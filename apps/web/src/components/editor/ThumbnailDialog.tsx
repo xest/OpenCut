@@ -46,7 +46,7 @@ interface ThumbnailDialogProps {
   projectBaseName?: string
 }
 
-const THUMB_PREFS_KEY = 'myopencut.thumbnail.prefs.v1'
+const THUMB_PREFS_KEY = 'myopencut.thumbnail.prefs.v2'
 
 export function ThumbnailDialog({
   open,
@@ -63,8 +63,8 @@ export function ThumbnailDialog({
   const [savedNotice, setSavedNotice] = useState<string | null>(null)
   const [showSafeZone, setShowSafeZone] = useState(true)
   const [options, setOptions] = useState<ThumbnailOptions>({
-    dimEnabled: false,
-    dimPercent: 20,
+    dimEnabled: true,
+    dimPercent: 30,
     grayscaleEnabled: true,
     overrideTextEnabled: false,
     overrideText: '',
@@ -302,7 +302,7 @@ export function ThumbnailDialog({
                         dimEnabled: Boolean(checked),
                         dimPercent:
                           Boolean(checked) && prev.dimPercent === 0
-                            ? 20
+                            ? 30
                             : prev.dimPercent,
                       }))
                     }
