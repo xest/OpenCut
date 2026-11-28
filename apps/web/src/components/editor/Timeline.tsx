@@ -7,6 +7,7 @@ import {
   Scissors,
   Space,
   Sparkles,
+  Timer,
   Trash2,
   Type,
   Unlock,
@@ -47,6 +48,7 @@ interface TimelineProps {
   onRemoveGaps: () => void
   onAddText: () => void
   onAddDynamicText?: () => void
+  onAddTimerText?: () => void
   onDeleteSelected: () => void
   onBeginDrag?: () => void
   onMoveVideoClip: (id: string, nextStart: number) => void
@@ -98,6 +100,7 @@ export function Timeline({
   onRemoveGaps,
   onAddText,
   onAddDynamicText,
+  onAddTimerText,
   onDeleteSelected,
   onBeginDrag,
   onMoveVideoClip,
@@ -524,6 +527,19 @@ export function Timeline({
               전체화면 텍스트
             </Button>
           )}
+          {onAddTimerText && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onAddTimerText}
+              className="h-7 px-2.5 text-xs border-emerald-600/50 bg-zinc-900 hover:bg-emerald-950/40 text-emerald-200"
+              title="시작 위치부터 00:00.00으로 카운트업되는 타이머 초시계 추가"
+            >
+              <Timer className="w-3.5 h-3.5 mr-1 text-emerald-400" />
+              타이머 초시계
+            </Button>
+          )}
 
           <Button
             type="button"
@@ -905,10 +921,14 @@ export function Timeline({
                           isSelected
                             ? t.isDynamic
                               ? 'bg-amber-600/40 border-amber-400 text-white ring-1 ring-amber-400/50'
-                              : 'bg-violet-600/40 border-violet-400 text-white ring-1 ring-violet-400/50'
+                              : t.isTimer
+                                ? 'bg-emerald-600/40 border-emerald-400 text-white ring-1 ring-emerald-400/50'
+                                : 'bg-violet-600/40 border-violet-400 text-white ring-1 ring-violet-400/50'
                             : t.isDynamic
                               ? 'bg-amber-950/60 border-amber-700/60 text-amber-200 hover:border-amber-500'
-                              : 'bg-violet-950/60 border-violet-700/60 text-violet-200 hover:border-violet-500'
+                              : t.isTimer
+                                ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-200 hover:border-emerald-500'
+                                : 'bg-violet-950/60 border-violet-700/60 text-violet-200 hover:border-violet-500'
                         }`}
                       >
                         <div
@@ -949,6 +969,9 @@ export function Timeline({
                         <span className="truncate pointer-events-none flex items-center gap-1">
                           {t.isDynamic && (
                             <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
+                          )}
+                          {t.isTimer && (
+                            <Timer className="w-3 h-3 text-emerald-300 shrink-0" />
                           )}
                           {t.text || '(빈 캡션)'}
                         </span>
