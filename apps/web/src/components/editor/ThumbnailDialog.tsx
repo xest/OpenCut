@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Download, Image as ImageIcon } from 'lucide-react'
+import { Download, Image as ImageIcon, Pipette, X } from 'lucide-react'
 import { PerCharColorEditor } from '#/components/editor/PerCharColorEditor'
 import { Button } from '#/components/ui/button'
 import { Checkbox } from '#/components/ui/checkbox'
@@ -12,7 +12,10 @@ import {
 import { Label } from '#/components/ui/label'
 import { Slider } from '#/components/ui/slider'
 import { saveFileInDirectory } from '#/editor/projectStorage'
-import { renderThumbnailFrame } from '#/editor/render'
+import {
+  renderThumbnailFrame,
+  sampleVideoFrameColorHex,
+} from '#/editor/render'
 import {
   CANVAS_PRESETS,
   type AspectRatio,
@@ -62,10 +65,14 @@ export function ThumbnailDialog({
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const [savedNotice, setSavedNotice] = useState<string | null>(null)
   const [showSafeZone, setShowSafeZone] = useState(true)
+  const [isPickingSpotColor, setIsPickingSpotColor] = useState(false)
   const [options, setOptions] = useState<ThumbnailOptions>({
     dimEnabled: true,
     dimPercent: 30,
     grayscaleEnabled: true,
+    spotColorEnabled: false,
+    spotColorHex: '#EF4444',
+    spotColorTolerance: 28,
     overrideTextEnabled: false,
     overrideText: '',
     overrideTextColor: '#FFFFFF',
@@ -106,7 +113,11 @@ export function ThumbnailDialog({
   useEffect(() => {
     if (!prefsReady) return
     try {
-      const { overrideText: _ignored, ...persistableOptions } = options
+      const {
+        overrideText: _ignored,
+        spotColorEnabled: _ignoredSpot,
+        ...persistableOptions
+      } = options
       window.localStorage.setItem(
         THUMB_PREFS_KEY,
         JSON.stringify({ showSafeZone, options: persistableOptions }),
@@ -115,6 +126,12 @@ export function ThumbnailDialog({
       // Ignore storage errors
     }
   }, [prefsReady, showSafeZone, options])
+
+  useEffect(() => {
+    if (!open) {
+      setIsPickingSpotColor(false)
+    }
+  }, [open])
 
   const preset = CANVAS_PRESETS[aspectRatio]
 
@@ -162,7 +179,9 @@ export function ThumbnailDialog({
       videoClip,
       activeTexts,
       currentTime: playhead,
-      options,
+      options: isPickingSpotColor
+        ? { ...options, grayscaleEnabled: false, dimEnabled: false }
+        : options,
       showSafeZone,
     })
   }, [
@@ -177,7 +196,37 @@ export function ThumbnailDialog({
     playhead,
     options,
     showSafeZone,
+    isPickingSpotColor,
   ])
+
+  const handlePreviewCanvasClick = (
+    e: React.MouseEvent<HTMLCanvasElement>,
+  ) => {
+    if (!isPickingSpotColor) return
+    const canvas = previewCanvasRef.current
+    if (!canvas) return
+    const rect = canvas.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+    const picked = sampleVideoFrameColorHex(
+      preset.width,
+      preset.height,
+      frameBitmap,
+      videoClip,
+      normX,
+      normY,
+    )
+    if (picked) {
+      setOptions((prev) => ({
+        ...prev,
+        grayscaleEnabled: true,
+        spotColorEnabled: true,
+        spotColorHex: picked,
+      }))
+    }
+    setIsPickingSpotColor(false)
+  }
 
   const handleDownload = () => {
     const outCanvas = document.createElement('canvas')
@@ -264,14 +313,31 @@ export function ThumbnailDialog({
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
           {/* Preview */}
-          <div className="md:col-span-6 flex flex-col items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900/70 p-3">
+          <div className="md:col-span-6 flex flex-col items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900/70 p-3 relative">
             <canvas
               ref={previewCanvasRef}
-              className="max-h-[56vh] max-w-full rounded shadow-lg border border-zinc-800 object-contain"
+              onClick={handlePreviewCanvasClick}
+              className={`max-h-[56vh] max-w-full rounded shadow-lg border object-contain ${
+                isPickingSpotColor
+                  ? 'border-amber-400 cursor-crosshair ring-2 ring-amber-400/50'
+                  : 'border-zinc-800'
+              }`}
               style={{
                 aspectRatio: `${preset.width} / ${preset.height}`,
               }}
             />
+            {isPickingSpotColor && (
+              <div className="mt-2 w-full rounded bg-amber-950/70 border border-amber-600/60 px-2.5 py-1 text-[11px] text-amber-200 flex items-center justify-between gap-2">
+                <span>미리보기 이미지에서 살릴 색상을 클릭하세요</span>
+                <button
+                  type="button"
+                  onClick={() => setIsPickingSpotColor(false)}
+                  className="text-amber-300 hover:text-white underline shrink-0"
+                >
+                  취소
+                </button>
+              </div>
+            )}
             <div className="mt-2 flex items-center gap-2 self-end">
               <Checkbox
                 id="thumb-safezone"
@@ -335,12 +401,14 @@ export function ThumbnailDialog({
                   <Checkbox
                     id="thumb-grayscale"
                     checked={Boolean(options.grayscaleEnabled)}
-                    onCheckedChange={(checked) =>
+                    onCheckedChange={(checked) => {
+                      const next = Boolean(checked)
+                      if (!next) setIsPickingSpotColor(false)
                       setOptions((prev) => ({
                         ...prev,
-                        grayscaleEnabled: Boolean(checked),
+                        grayscaleEnabled: next,
                       }))
-                    }
+                    }}
                   />
                   <Label
                     htmlFor="thumb-grayscale"
@@ -353,6 +421,83 @@ export function ThumbnailDialog({
                   {options.grayscaleEnabled ? 'ON' : 'OFF'}
                 </span>
               </div>
+              {options.grayscaleEnabled && (
+                <div className="pt-2 border-t border-zinc-800/70 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={isPickingSpotColor ? 'default' : 'outline'}
+                        onClick={() => setIsPickingSpotColor((v) => !v)}
+                        className={`h-7 px-2 text-xs ${
+                          isPickingSpotColor
+                            ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                            : 'border-zinc-700 text-zinc-200 hover:bg-zinc-800'
+                        }`}
+                        title="이미지에서 살릴 색상을 스포이드로 선택합니다"
+                      >
+                        <Pipette className="w-3.5 h-3.5 mr-1 text-amber-300" />
+                        {isPickingSpotColor ? '색상 선택 중...' : '스포이드 포인트 컬러'}
+                      </Button>
+                      {options.spotColorEnabled && (
+                        <input
+                          type="color"
+                          value={options.spotColorHex ?? '#EF4444'}
+                          onChange={(e) =>
+                            setOptions((prev) => ({
+                              ...prev,
+                              spotColorHex: e.target.value.toUpperCase(),
+                            }))
+                          }
+                          title="선택된 포인트 컬러 미세 조정"
+                          className="w-7 h-7 rounded bg-transparent border border-zinc-700 cursor-pointer"
+                        />
+                      )}
+                    </div>
+                    {options.spotColorEnabled && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          setOptions((prev) => ({
+                            ...prev,
+                            spotColorEnabled: false,
+                          }))
+                        }
+                        className="h-6 px-1.5 text-[11px] text-zinc-400 hover:text-white"
+                      >
+                        <X className="w-3 h-3 mr-0.5" />
+                        해제
+                      </Button>
+                    )}
+                  </div>
+                  {options.spotColorEnabled && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                        <span>유사 색상 허용 범위</span>
+                        <span className="font-mono text-amber-300">
+                          {options.spotColorTolerance ?? 28}
+                        </span>
+                      </div>
+                      <Slider
+                        min={5}
+                        max={80}
+                        step={1}
+                        value={[options.spotColorTolerance ?? 28]}
+                        onValueChange={(val) => {
+                          const v = Array.isArray(val) ? val[0] : val
+                          setOptions((prev) => ({
+                            ...prev,
+                            spotColorTolerance: v,
+                          }))
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Replacement Overlay Text */}
