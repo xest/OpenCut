@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { formatStopwatchTime } from './render'
 import {
   computeMusicGainAtTime,
   removeGaps,
@@ -95,5 +96,13 @@ describe('timelineOps', () => {
     expect(computeMusicGainAtTime(music, 10, 20)).toBeCloseTo(0.8)
     expect(computeMusicGainAtTime(music, 19, 20)).toBeCloseTo(0.4)
     expect(computeMusicGainAtTime(music, 20, 20)).toBeCloseTo(0)
+  })
+
+  it('formats stopwatch time as MM:SS.CC from elapsed seconds', () => {
+    expect(formatStopwatchTime(-1)).toBe('00:00.00')
+    expect(formatStopwatchTime(0)).toBe('00:00.00')
+    expect(formatStopwatchTime(1.23)).toBe('00:01.23')
+    expect(formatStopwatchTime(65.4)).toBe('01:05.40')
+    expect(formatStopwatchTime(600.05)).toBe('10:00.05')
   })
 })

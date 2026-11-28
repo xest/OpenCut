@@ -83,6 +83,7 @@ export interface TextClip {
   y: number // 0..1 normalized
   align: 'left' | 'center' | 'right'
   isDynamic?: boolean
+  isTimer?: boolean
   transition?: 'none' | 'shrink' | 'grow'
   transitionDuration?: number // seconds, default 2
   transitionStartPos?: NineGridPosition

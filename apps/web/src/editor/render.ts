@@ -142,6 +142,15 @@ function getSafeGridCenter(
   return { cx, cy }
 }
 
+export function formatStopwatchTime(elapsedSec: number): string {
+  const totalCentis = Math.max(0, Math.floor(elapsedSec * 100 + 1e-6))
+  const cs = totalCentis % 100
+  const totalSecs = Math.floor(totalCentis / 100)
+  const secs = totalSecs % 60
+  const mins = Math.floor(totalSecs / 60)
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`
+}
+
 export function drawTextClip(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -149,16 +158,31 @@ export function drawTextClip(
   clip: TextClip,
   currentTime?: number,
 ) {
-  if (!clip.text) return
+  if (!clip.text && !clip.isTimer) return
   const unitScale = Math.min(width, height) / 1080
   const fontSize = Math.max(12, clip.fontSize * unitScale)
   const lineHeight = fontSize * 1.25
 
   ctx.save()
   ctx.font = `${clip.fontWeight} ${fontSize}px "Inter Variable", "Noto Sans KR", sans-serif`
+  ctx.textAlign = 'left'
   ctx.textBaseline = 'middle'
 
-  const lines = clip.text.split('\n')
+  const displayText = clip.isTimer
+    ? (() => {
+        const elapsed = Math.max(
+          0,
+          (currentTime ?? clip.timelineStart) - clip.timelineStart,
+        )
+        const timerStr = formatStopwatchTime(elapsed)
+        if (clip.text.includes('00:00.00')) {
+          return clip.text.replace('00:00.00', timerStr)
+        }
+        return clip.text || timerStr
+      })()
+    : clip.text
+
+  const lines = displayText.split('\n')
   const totalHeight = lines.length * lineHeight
   const safe = getSafeZoneRect(
     width,
@@ -167,11 +191,21 @@ export function drawTextClip(
   )
   const padY = clip.backgroundColor ? fontSize * 0.28 : 0
 
+  const useFastLineDraw =
+    !clip.isTimer && Object.keys(clip.charColors).length === 0
+
   // Measure each line first so 9-grid and background box stay exact
+  const digitAdvance = clip.isTimer ? ctx.measureText('8').width : 0
   const lineWidths = lines.map((line) => {
+    if (useFastLineDraw) {
+      return ctx.measureText(line).width
+    }
     let w = 0
     for (const ch of line) {
-      w += ctx.measureText(ch).width
+      w +=
+        clip.isTimer && ch >= '0' && ch <= '9'
+          ? digitAdvance
+          : ctx.measureText(ch).width
     }
     return w
   })
@@ -273,9 +307,26 @@ export function drawTextClip(
     if (clip.align === 'left') cursorX = anchorX
     if (clip.align === 'right') cursorX = anchorX - lineW
 
+    if (useFastLineDraw) {
+      if (clip.strokeWidth > 0) {
+        ctx.lineJoin = 'round'
+        ctx.miterLimit = 2
+        ctx.lineWidth = clip.strokeWidth * unitScale * 2
+        ctx.strokeStyle = clip.strokeColor || '#000000'
+        ctx.strokeText(line, cursorX, y)
+      }
+      ctx.fillStyle = clip.defaultColor
+      ctx.fillText(line, cursorX, y)
+      globalCharIndex += line.length + 1
+      continue
+    }
+
     for (let i = 0; i < line.length; i++) {
       const ch = line[i]
-      const chW = ctx.measureText(ch).width
+      const rawW = ctx.measureText(ch).width
+      const isTimerDigit = clip.isTimer && ch >= '0' && ch <= '9'
+      const chW = isTimerDigit ? digitAdvance : rawW
+      const drawX = isTimerDigit ? cursorX + (digitAdvance - rawW) / 2 : cursorX
       const color = clip.charColors[globalCharIndex] ?? clip.defaultColor
 
       if (clip.strokeWidth > 0) {
@@ -283,11 +334,11 @@ export function drawTextClip(
         ctx.miterLimit = 2
         ctx.lineWidth = clip.strokeWidth * unitScale * 2
         ctx.strokeStyle = clip.strokeColor || '#000000'
-        ctx.strokeText(ch, cursorX, y)
+        ctx.strokeText(ch, drawX, y)
       }
 
       ctx.fillStyle = color
-      ctx.fillText(ch, cursorX, y)
+      ctx.fillText(ch, drawX, y)
 
       cursorX += chW
       globalCharIndex++
@@ -343,47 +394,37 @@ export function drawVideoMasks(
   for (const mask of masks) {
     if (mask.points.length < 3) continue
     const feather = Math.max(0, (mask.featherPx ?? 14) * unitScale)
+    const blurRadius =
+      mask.mode === 'blur' ? Math.max(2, (mask.blurPx ?? 24) * unitScale) : 0
 
-    if (mask.mode === 'blur') {
-      if (!videoElement) continue
-      const blurRadius = Math.max(2, (mask.blurPx ?? 24) * unitScale)
-      const patchCanvas = getScratchCanvas('patch', width, height)
-      const alphaCanvas = getScratchCanvas('alpha', width, height)
-      if (!patchCanvas || !alphaCanvas) continue
-      const pCtx = patchCanvas.getContext('2d')
-      const aCtx = alphaCanvas.getContext('2d')
-      if (!pCtx || !aCtx) continue
-
-      aCtx.clearRect(0, 0, width, height)
-      aCtx.save()
-      if (feather > 0) aCtx.filter = `blur(${feather}px)`
-      aCtx.fillStyle = '#ffffff'
-      aCtx.beginPath()
-      aCtx.moveTo(mask.points[0].x * width, mask.points[0].y * height)
-      for (let i = 1; i < mask.points.length; i++) {
-        aCtx.lineTo(mask.points[i].x * width, mask.points[i].y * height)
-      }
-      aCtx.closePath()
-      aCtx.fill()
-      aCtx.restore()
-
-      pCtx.clearRect(0, 0, width, height)
-      pCtx.save()
-      pCtx.filter = `blur(${blurRadius}px)`
-      drawVideoFrame(pCtx, width, height, videoElement, clip)
-      pCtx.filter = 'none'
-      pCtx.globalCompositeOperation = 'destination-in'
-      pCtx.drawImage(alphaCanvas, 0, 0)
-      pCtx.restore()
-
-      ctx.drawImage(patchCanvas, 0, 0)
-      continue
+    let minX = width
+    let minY = height
+    let maxX = 0
+    let maxY = 0
+    for (const pt of mask.points) {
+      const px = pt.x * width
+      const py = pt.y * height
+      if (px < minX) minX = px
+      if (py < minY) minY = py
+      if (px > maxX) maxX = px
+      if (py > maxY) maxY = py
     }
+    const pad = Math.ceil(feather * 2 + blurRadius * 2 + 8)
+    const bx = Math.max(0, Math.floor(minX - pad))
+    const by = Math.max(0, Math.floor(minY - pad))
+    const bx2 = Math.min(width, Math.ceil(maxX + pad))
+    const by2 = Math.min(height, Math.ceil(maxY + pad))
+    const bw = bx2 - bx
+    const bh = by2 - by
+    if (bw <= 0 || bh <= 0) continue
 
-    // clean-plate mode
-    const key = `${clip.assetId}:${(mask.refSourceTime ?? clip.sourceStart).toFixed(2)}`
-    const plate = cleanPlates?.get(key)
-    if (!plate) continue
+    const sourceImage =
+      mask.mode === 'blur'
+        ? videoElement
+        : cleanPlates?.get(
+            `${clip.assetId}:${(mask.refSourceTime ?? clip.sourceStart).toFixed(2)}`,
+          )
+    if (!sourceImage) continue
 
     const patchCanvas = getScratchCanvas('patch', width, height)
     const alphaCanvas = getScratchCanvas('alpha', width, height)
@@ -392,8 +433,11 @@ export function drawVideoMasks(
     const aCtx = alphaCanvas.getContext('2d')
     if (!pCtx || !aCtx) continue
 
-    aCtx.clearRect(0, 0, width, height)
+    aCtx.clearRect(bx, by, bw, bh)
     aCtx.save()
+    aCtx.beginPath()
+    aCtx.rect(bx, by, bw, bh)
+    aCtx.clip()
     if (feather > 0) aCtx.filter = `blur(${feather}px)`
     aCtx.fillStyle = '#ffffff'
     aCtx.beginPath()
@@ -405,14 +449,19 @@ export function drawVideoMasks(
     aCtx.fill()
     aCtx.restore()
 
-    pCtx.clearRect(0, 0, width, height)
+    pCtx.clearRect(bx, by, bw, bh)
     pCtx.save()
-    drawVideoFrame(pCtx, width, height, plate, clip)
+    pCtx.beginPath()
+    pCtx.rect(bx, by, bw, bh)
+    pCtx.clip()
+    if (blurRadius > 0) pCtx.filter = `blur(${blurRadius}px)`
+    drawVideoFrame(pCtx, width, height, sourceImage, clip)
+    pCtx.filter = 'none'
     pCtx.globalCompositeOperation = 'destination-in'
-    pCtx.drawImage(alphaCanvas, 0, 0)
+    pCtx.drawImage(alphaCanvas, bx, by, bw, bh, bx, by, bw, bh)
     pCtx.restore()
 
-    ctx.drawImage(patchCanvas, 0, 0)
+    ctx.drawImage(patchCanvas, bx, by, bw, bh, bx, by, bw, bh)
   }
 }
 
