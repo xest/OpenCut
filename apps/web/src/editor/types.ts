@@ -31,6 +31,7 @@ export interface MediaAsset {
   width: number
   height: number
   resolutionTag: string
+  relativePath?: string
 }
 
 export interface VideoMaskRegion {
@@ -116,8 +117,11 @@ export type NineGridPosition =
 
 export interface ThumbnailOptions {
   dimEnabled: boolean
-  dimPercent: number // default 20 when dimEnabled is checked
+  dimPercent: number // default 30 when dimEnabled is checked
   grayscaleEnabled?: boolean
+  spotColorEnabled?: boolean
+  spotColorHex?: string
+  spotColorTolerance?: number // 5..80, default 28
   overrideTextEnabled: boolean
   overrideText: string
   overrideTextColor: string

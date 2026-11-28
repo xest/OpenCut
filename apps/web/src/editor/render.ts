@@ -565,6 +565,159 @@ function getGridAnchor(
   return { x, y, hAlign: resolvedH, vAlign: resolvedV }
 }
 
+function parseHexRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, '')
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16)
+    const g = parseInt(clean[1] + clean[1], 16)
+    const b = parseInt(clean[2] + clean[2], 16)
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null
+    return [r, g, b]
+  }
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16)
+    const g = parseInt(clean.slice(2, 4), 16)
+    const b = parseInt(clean.slice(4, 6), 16)
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null
+    return [r, g, b]
+  }
+  return null
+}
+
+function rgbToHsl(
+  r: number,
+  g: number,
+  b: number,
+): { h: number; s: number; l: number } {
+  const rn = r / 255
+  const gn = g / 255
+  const bn = b / 255
+  const max = Math.max(rn, gn, bn)
+  const min = Math.min(rn, gn, bn)
+  const l = (max + min) / 2
+  const d = max - min
+  if (d === 0) return { h: 0, s: 0, l }
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+  let h = 0
+  if (max === rn) {
+    h = (gn - bn) / d + (gn < bn ? 6 : 0)
+  } else if (max === gn) {
+    h = (bn - rn) / d + 2
+  } else {
+    h = (rn - gn) / d + 4
+  }
+  return { h: h * 60, s, l }
+}
+
+function applySelectiveColorSplash(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  targetHex: string,
+  tolerance = 28,
+) {
+  const parsed = parseHexRgb(targetHex)
+  if (!parsed) return
+  const [tr, tg, tb] = parsed
+  const targetHsl = rgbToHsl(tr, tg, tb)
+  const tol = Math.max(5, Math.min(80, tolerance))
+  const tolHue = Math.max(8, tol * 0.9)
+  const minSat = Math.max(0.06, targetHsl.s * 0.25)
+  const isChromatic = targetHsl.s > 0.12
+
+  const img = ctx.getImageData(0, 0, width, height)
+  const data = img.data
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i]
+    const g = data[i + 1]
+    const b = data[i + 2]
+    const gray = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    const dr = r - tr
+    const dg = g - tg
+    const db = b - tb
+    const rgbDist = Math.sqrt(dr * dr + dg * dg + db * db) / 4.4
+    const rgbScore = rgbDist / Math.max(8, tol)
+
+    let dist = rgbScore
+    if (isChromatic) {
+      const hsl = rgbToHsl(r, g, b)
+      const rawDh = Math.abs(hsl.h - targetHsl.h)
+      const dh = rawDh > 180 ? 360 - rawDh : rawDh
+      const hueScore = dh / tolHue
+      const satPenalty = hsl.s < minSat ? (minSat - hsl.s) / minSat : 0
+      const dl = Math.abs(hsl.l - targetHsl.l)
+      const lightPenalty = dl > 0.45 ? (dl - 0.45) * 2.5 : 0
+      const hslScore = Math.max(
+        hueScore,
+        hueScore * 0.7 + satPenalty + lightPenalty,
+      )
+      dist = Math.min(hslScore, rgbScore)
+    }
+
+    let keep = 0
+    if (dist <= 0.75) {
+      keep = 1
+    } else if (dist < 1.15) {
+      const t = (1.15 - dist) / (1.15 - 0.75)
+      keep = t * t * (3 - 2 * t)
+    }
+
+    if (keep < 1) {
+      data[i] = gray + (r - gray) * keep
+      data[i + 1] = gray + (g - gray) * keep
+      data[i + 2] = gray + (b - gray) * keep
+    }
+  }
+
+  ctx.putImageData(img, 0, 0)
+}
+
+export function sampleVideoFrameColorHex(
+  width: number,
+  height: number,
+  videoElement: HTMLVideoElement | HTMLCanvasElement | ImageBitmap | null,
+  videoClip: VideoClip | null,
+  normX: number,
+  normY: number,
+): string | null {
+  if (!videoElement || !videoClip || typeof document === 'undefined') return null
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.fillStyle = '#000000'
+  ctx.fillRect(0, 0, width, height)
+  drawVideoFrame(ctx, width, height, videoElement, videoClip)
+
+  const cx = Math.max(0, Math.min(width - 1, Math.round(normX * width)))
+  const cy = Math.max(0, Math.min(height - 1, Math.round(normY * height)))
+  const x0 = Math.max(0, cx - 1)
+  const y0 = Math.max(0, cy - 1)
+  const x1 = Math.min(width - 1, cx + 1)
+  const y1 = Math.min(height - 1, cy + 1)
+  const sw = x1 - x0 + 1
+  const sh = y1 - y0 + 1
+  const data = ctx.getImageData(x0, y0, sw, sh).data
+
+  let sr = 0
+  let sg = 0
+  let sb = 0
+  const count = sw * sh
+  for (let i = 0; i < data.length; i += 4) {
+    sr += data[i]
+    sg += data[i + 1]
+    sb += data[i + 2]
+  }
+  const toHex = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v / count)))
+      .toString(16)
+      .padStart(2, '0')
+  return `#${toHex(sr)}${toHex(sg)}${toHex(sb)}`.toUpperCase()
+}
+
 export function renderThumbnailFrame(params: {
   ctx: CanvasRenderingContext2D
   width: number
@@ -596,10 +749,21 @@ export function renderThumbnailFrame(params: {
 
   if (videoElement && videoClip) {
     if (options.grayscaleEnabled) {
-      ctx.save()
-      ctx.filter = 'grayscale(100%)'
-      drawVideoFrame(ctx, width, height, videoElement, videoClip)
-      ctx.restore()
+      if (options.spotColorEnabled && options.spotColorHex) {
+        drawVideoFrame(ctx, width, height, videoElement, videoClip)
+        applySelectiveColorSplash(
+          ctx,
+          width,
+          height,
+          options.spotColorHex,
+          options.spotColorTolerance ?? 28,
+        )
+      } else {
+        ctx.save()
+        ctx.filter = 'grayscale(100%)'
+        drawVideoFrame(ctx, width, height, videoElement, videoClip)
+        ctx.restore()
+      }
     } else {
       drawVideoFrame(ctx, width, height, videoElement, videoClip)
     }
