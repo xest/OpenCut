@@ -57,9 +57,11 @@ import {
 import { exportFhdMp4 } from '#/editor/exporter'
 import {
   clearAutosaveProject,
+  computeRelativePath,
   parseProjectJson,
+  resolveAssetsFromDirectory,
   resolveSavedAssetFiles,
-  saveAssetHandle,
+  saveAssetHandlesForFile,
   saveBlobWithPicker,
   saveFileInDirectory,
   saveProjectWithHandle,
@@ -310,6 +312,8 @@ function Editor() {
   const [pendingProject, setPendingProject] = useState<ProjectFileV1 | null>(
     null,
   )
+  const pendingRelinkMapRef = useRef<Map<string, File>>(new Map())
+  const [pendingRelinkCount, setPendingRelinkCount] = useState(0)
   const [pendingIsAutosave, setPendingIsAutosave] = useState(false)
   const [relinkNotice, setRelinkNotice] = useState<string | null>(null)
   const [aiRemovalState, setAiRemovalState] = useState<{
@@ -659,9 +663,11 @@ function Editor() {
       }
 
       if (missingNames.length > 0 && !allowPartial) {
+        const linkedCount = Object.keys(nextAssets).length
+        setPendingRelinkCount(linkedCount)
         setPendingProject(project)
         setRelinkNotice(
-          `원본 파일 ${missingNames.length}개(${missingNames.slice(0, 3).join(', ')}${missingNames.length > 3 ? ' 등' : ''})를 선택해 연결하세요.`,
+          `총 ${project.assets.length}개 중 ${linkedCount}개 연결됨 · 남은 원본 파일 ${missingNames.length}개(${missingNames.slice(0, 3).join(', ')}${missingNames.length > 3 ? ' 등' : ''})를 추가로 선택하세요.`,
         )
         return false
       }
@@ -680,6 +686,8 @@ function Editor() {
       )
       setPlayhead(project.playhead ?? 0)
       setSelection(null)
+      pendingRelinkMapRef.current.clear()
+      setPendingRelinkCount(0)
       setPendingProject(null)
       setPendingIsAutosave(false)
       setRelinkNotice(null)
@@ -809,8 +817,12 @@ function Editor() {
         projectFileHandleRef.current = handle
         setProjectFileName(file.name)
         setPendingIsAutosave(false)
-        const resolved = await resolveSavedAssetFiles(parsed.assets)
-        applyRestoredProject(parsed, resolved, false)
+        const resolved = await resolveSavedAssetFiles(
+          parsed.assets,
+          workspaceDirHandle,
+        )
+        pendingRelinkMapRef.current = new Map(resolved)
+        applyRestoredProject(parsed, pendingRelinkMapRef.current, false)
         return
       } catch (err) {
         if ((err as Error).name === 'AbortError') return
@@ -828,33 +840,108 @@ function Editor() {
         const parsed = parseProjectJson(raw)
         setProjectFileName(file.name)
         setPendingIsAutosave(false)
-        const resolved = await resolveSavedAssetFiles(parsed.assets)
-        applyRestoredProject(parsed, resolved, false)
+        const resolved = await resolveSavedAssetFiles(
+          parsed.assets,
+          workspaceDirHandle,
+        )
+        pendingRelinkMapRef.current = new Map(resolved)
+        applyRestoredProject(parsed, pendingRelinkMapRef.current, false)
       } catch (err) {
         setRelinkNotice(
           `프로젝트 파일을 읽지 못했습니다: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     },
-    [applyRestoredProject],
+    [workspaceDirHandle, applyRestoredProject],
   )
 
   const handleRelinkFiles = useCallback(
-    (files: FileList | null) => {
+    (files: FileList | File[] | null, handles?: FileSystemFileHandle[]) => {
       if (!files || !pendingProject) return
       const list = Array.from(files)
-      const fileMap = new Map<string, File>()
+      if (list.length === 0) return
+
       for (const meta of pendingProject.assets) {
-        const exact = list.find(
-          (f) => f.name === meta.name && (meta.size ? f.size === meta.size : true),
+        let matchedIdx = list.findIndex(
+          (f) =>
+            f.name === meta.name &&
+            (meta.size ? f.size === meta.size : true),
         )
-        const byName = exact ?? list.find((f) => f.name === meta.name)
-        if (byName) fileMap.set(meta.id, byName)
+        if (matchedIdx === -1) {
+          matchedIdx = list.findIndex(
+            (f) => f.name.toLowerCase() === meta.name.toLowerCase(),
+          )
+        }
+        if (matchedIdx !== -1) {
+          const matchedFile = list[matchedIdx]
+          pendingRelinkMapRef.current.set(meta.id, matchedFile)
+          if (handles?.[matchedIdx]) {
+            void saveAssetHandlesForFile(
+              meta.id,
+              matchedFile,
+              handles[matchedIdx],
+            )
+          }
+        }
       }
-      applyRestoredProject(pendingProject, fileMap, false)
+      applyRestoredProject(pendingProject, pendingRelinkMapRef.current, false)
     },
     [pendingProject, applyRestoredProject],
   )
+
+  const pickRelinkFilesWithHandles = useCallback(async () => {
+    const win = window as Window & {
+      showOpenFilePicker?: (opts?: unknown) => Promise<FileSystemFileHandle[]>
+    }
+    if (typeof win.showOpenFilePicker === 'function') {
+      try {
+        const handles = await win.showOpenFilePicker({
+          multiple: true,
+          types: [
+            {
+              description: '비디오 및 오디오 파일',
+              accept: {
+                'video/*': ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'],
+                'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
+              },
+            },
+          ],
+        })
+        const files = await Promise.all(handles.map((h) => h.getFile()))
+        handleRelinkFiles(files, handles)
+        return
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return
+      }
+    }
+    relinkInputRef.current?.click()
+  }, [handleRelinkFiles])
+
+  const pickRelinkDirectory = useCallback(async () => {
+    if (!pendingProject) return
+    const win = window as Window & {
+      showDirectoryPicker?: (opts?: {
+        mode?: 'read' | 'readwrite'
+      }) => Promise<FileSystemDirectoryHandle>
+    }
+    if (typeof win.showDirectoryPicker !== 'function') {
+      relinkInputRef.current?.click()
+      return
+    }
+    try {
+      const dirHandle = await win.showDirectoryPicker({ mode: 'read' })
+      const matched = await resolveAssetsFromDirectory(
+        dirHandle,
+        pendingProject.assets,
+      )
+      for (const [assetId, file] of matched.entries()) {
+        pendingRelinkMapRef.current.set(assetId, file)
+      }
+      applyRestoredProject(pendingProject, pendingRelinkMapRef.current, false)
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return
+    }
+  }, [pendingProject, applyRestoredProject])
 
   const handleRunAiMusicRemoval = useCallback(
     async (clip: VideoClip) => {
@@ -1132,6 +1219,9 @@ function Editor() {
       const url = URL.createObjectURL(file)
       try {
         const meta = await readVideoMetadata(url)
+        const relativePath = handles?.[idx]
+          ? await computeRelativePath(workspaceDirHandle, handles[idx])
+          : undefined
         const asset: MediaAsset = {
           id: nextId('asset'),
           name: file.name,
@@ -1142,10 +1232,10 @@ function Editor() {
           width: meta.width,
           height: meta.height,
           resolutionTag: detectResolutionTag(meta.width, meta.height),
+          ...(relativePath ? { relativePath } : {}),
         }
         if (handles?.[idx]) {
-          void saveAssetHandle(asset.id, handles[idx])
-          void saveAssetHandle(`${file.name}::${file.size}`, handles[idx])
+          void saveAssetHandlesForFile(asset.id, file, handles[idx])
         }
         setAssets((prev) => ({ ...prev, [asset.id]: asset }))
         appendVideoAssetToTimeline(asset, aspectRatio)
@@ -1256,12 +1346,18 @@ function Editor() {
     videoInputRef.current?.click()
   }
 
-  const handleImportMusic = async (files: FileList | null) => {
+  const handleImportMusic = async (
+    files: FileList | File[] | null,
+    handles?: FileSystemFileHandle[],
+  ) => {
     if (!files || files.length === 0) return
     const file = files[0]
     const url = URL.createObjectURL(file)
     try {
       const meta = await readAudioMetadata(url)
+      const relativePath = handles?.[0]
+        ? await computeRelativePath(workspaceDirHandle, handles[0])
+        : undefined
       const asset: MediaAsset = {
         id: nextId('music-asset'),
         name: file.name,
@@ -1272,6 +1368,10 @@ function Editor() {
         width: 0,
         height: 0,
         resolutionTag: 'Audio',
+        ...(relativePath ? { relativePath } : {}),
+      }
+      if (handles?.[0]) {
+        void saveAssetHandlesForFile(asset.id, file, handles[0])
       }
       setAssets((prev) => ({ ...prev, [asset.id]: asset }))
       const mId = nextId('music')
@@ -1290,6 +1390,33 @@ function Editor() {
     } catch {
       URL.revokeObjectURL(url)
     }
+  }
+
+  const pickMusicWithHandle = async () => {
+    const win = window as Window & {
+      showOpenFilePicker?: (opts?: unknown) => Promise<FileSystemFileHandle[]>
+    }
+    if (typeof win.showOpenFilePicker === 'function') {
+      try {
+        const handles = await win.showOpenFilePicker({
+          multiple: false,
+          types: [
+            {
+              description: '오디오 파일',
+              accept: {
+                'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
+              },
+            },
+          ],
+        })
+        const files = await Promise.all(handles.map((h) => h.getFile()))
+        await handleImportMusic(files, handles)
+        return
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return
+      }
+    }
+    audioInputRef.current?.click()
   }
 
   const handleSwitchAspectRatio = (nextRatio: AspectRatio) => {
@@ -2359,15 +2486,45 @@ function Editor() {
               </Button>
             )}
             {pendingProject && pendingProject.assets.length > 0 && (
-              <Button
-                type="button"
-                size="xs"
-                className="bg-sky-600 hover:bg-sky-700 text-white"
-                onClick={() => relinkInputRef.current?.click()}
-              >
-                <Upload className="w-3 h-3 mr-1" />
-                원본 파일 선택하여 복원
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  size="xs"
+                  className="bg-sky-600 hover:bg-sky-700 text-white"
+                  onClick={() => void pickRelinkFilesWithHandles()}
+                >
+                  <Upload className="w-3 h-3 mr-1" />
+                  원본 파일 선택하여 복원
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  className="border-sky-700/70 text-sky-200 hover:bg-sky-900/50"
+                  onClick={() => void pickRelinkDirectory()}
+                  title="원본 파일들이 있는 폴더를 선택하면 한 번에 자동으로 연결합니다"
+                >
+                  <FolderOpen className="w-3 h-3 mr-1" />
+                  폴더 선택하여 자동 연결
+                </Button>
+                {pendingRelinkCount > 0 && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="border-emerald-700/70 text-emerald-300 hover:bg-emerald-950/50"
+                    onClick={() =>
+                      applyRestoredProject(
+                        pendingProject,
+                        pendingRelinkMapRef.current,
+                        true,
+                      )
+                    }
+                  >
+                    연결된 파일({pendingRelinkCount}개)만으로 열기
+                  </Button>
+                )}
+              </>
             )}
             <Button
               type="button"
@@ -2378,6 +2535,8 @@ function Editor() {
                 if (pendingIsAutosave) {
                   void clearAutosaveProject()
                 }
+                pendingRelinkMapRef.current.clear()
+                setPendingRelinkCount(0)
                 setPendingProject(null)
                 setPendingIsAutosave(false)
                 setRelinkNotice(null)
@@ -2448,7 +2607,7 @@ function Editor() {
               size="sm"
               variant="outline"
               className="w-full border-emerald-700/60 text-emerald-300 hover:bg-emerald-950/40 text-xs"
-              onClick={() => audioInputRef.current?.click()}
+              onClick={() => void pickMusicWithHandle()}
             >
               <Music className="w-3.5 h-3.5 mr-1.5" />
               배경 음악 추가
