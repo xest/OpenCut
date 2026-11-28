@@ -121,7 +121,7 @@ export async function saveProjectWithHandle(
   const blob = new Blob([json], { type: 'application/json' })
   const stamp = new Date().toISOString().slice(0, 10)
   const suggestedName =
-    currentFileName || existingHandle?.name || `project-${stamp}.kremble.json`
+    currentFileName || existingHandle?.name || `project-${stamp}.json`
 
   const win = window as Window & {
     showSaveFilePicker?: (opts?: unknown) => Promise<FileSystemFileHandle>
@@ -190,7 +190,7 @@ export async function downloadProjectJson(
   const stamp = new Date().toISOString().slice(0, 10)
   return saveBlobWithPicker(
     blob,
-    filename ?? `project-${stamp}.kremble.json`,
+    filename ?? `project-${stamp}.json`,
     'Kremble Cut 프로젝트 파일',
     'application/json',
     ['.json'],
