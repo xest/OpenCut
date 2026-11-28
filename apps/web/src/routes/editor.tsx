@@ -40,6 +40,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '#/components/ui/dialog'
@@ -177,7 +178,6 @@ function Editor() {
   const [lockedCaptionLayers, setLockedCaptionLayers] = useState<number[]>([])
   const [musicTrackLocked, setMusicTrackLocked] = useState(false)
   const [audioDb, setAudioDb] = useState<[number, number]>([-60, -60])
-  const [saveFeedback, setSaveFeedback] = useState<string | null>(null)
   const [projectFileName, setProjectFileName] = useState<string | null>(null)
   const [welcomeOpen, setWelcomeOpen] = useState(false)
   const [newProjectName, setNewProjectName] = useState(
@@ -260,12 +260,14 @@ function Editor() {
 
   const [thumbnailOpen, setThumbnailOpen] = useState(false)
   const [exportState, setExportState] = useState<{
+    open: boolean
     active: boolean
     progress: number
     status: string
     targetRatio: AspectRatio | null
     error: string | null
   }>({
+    open: false,
     active: false,
     progress: 0,
     status: '',
@@ -690,7 +692,7 @@ function Editor() {
     const rawName = newProjectName.trim() || `kremble-${new Date().toISOString().slice(0, 10)}`
     const fileName = rawName.endsWith('.json')
       ? rawName
-      : `${rawName}.kremble.json`
+      : `${rawName}.json`
 
     const win = window as Window & {
       showDirectoryPicker?: (opts?: {
@@ -745,8 +747,6 @@ function Editor() {
     setRelinkNotice(null)
     void clearAutosaveProject()
     setWelcomeOpen(false)
-    setSaveFeedback(`새 프로젝트 시작 (${fileName})`)
-    window.setTimeout(() => setSaveFeedback(null), 2500)
   }, [newProjectName, aspectRatio])
 
   const handleSaveProject = useCallback(
@@ -769,10 +769,6 @@ function Editor() {
       if (res.handle) {
         projectFileHandleRef.current = res.handle
         setProjectFileName(res.handle.name)
-      }
-      if (res.saved) {
-        setSaveFeedback('저장됨')
-        window.setTimeout(() => setSaveFeedback(null), 1800)
       }
     },
     [
@@ -1662,6 +1658,37 @@ function Editor() {
     setMultiSelection({ videoIds: [], textIds: [] })
   }, [playhead, activeVideoClip, textClips, aspectRatio, pushHistory])
 
+  const handleAddTimerText = useCallback(() => {
+    pushHistory()
+    const id = nextId('text')
+    const timelineStart = activeVideoClip ? activeVideoClip.timelineStart : playhead
+    const duration = activeVideoClip ? activeVideoClip.duration : 10
+    const layer = findFreeTextLayer(textClips, timelineStart, duration)
+    const defaultSize = 64
+    const newText: TextClip = {
+      id,
+      text: '00:00.00',
+      defaultColor: '#FFFFFF',
+      charColors: {},
+      fontSize: defaultSize,
+      fontWeight: 800,
+      strokeColor: '#000000',
+      strokeWidth: Number((defaultSize * 0.1).toFixed(1)),
+      backgroundColor: '',
+      timelineStart,
+      duration,
+      layer,
+      x: 0.5,
+      y: aspectRatio === '9:16' ? 0.16 : 0.13,
+      align: 'center',
+      isTimer: true,
+      transition: 'none',
+    }
+    setTextClips((prev) => [...prev, newText])
+    setSelection({ kind: 'text', id })
+    setMultiSelection({ videoIds: [], textIds: [] })
+  }, [playhead, activeVideoClip, textClips, aspectRatio, pushHistory])
+
   const handleMarqueeSelect = useCallback(
     (sel: { videoIds: string[]; textIds: string[] }) => {
       setMultiSelection(sel)
@@ -1823,6 +1850,13 @@ function Editor() {
   // Keyboard shortcuts (Premiere Pro compatible)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (exportState.open) {
+        if (e.key === 'Escape' && !exportState.active) {
+          return
+        }
+        e.preventDefault()
+        return
+      }
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -1961,15 +1995,18 @@ function Editor() {
     totalDuration,
     videoClips,
     playhead,
+    exportState.open,
+    exportState.active,
   ])
 
   const handleExport = async (targetRatio: AspectRatio) => {
-    if (videoClips.length === 0) return
+    if (videoClips.length === 0 || exportState.open) return
     setIsPlaying(false)
     const controller = new AbortController()
     exportAbortRef.current = controller
 
     setExportState({
+      open: true,
       active: true,
       progress: 0,
       status: '내보내기 준비 중...',
@@ -2021,12 +2058,13 @@ function Editor() {
       }
 
       setExportState({
+        open: true,
         active: false,
         progress: saved ? 1 : 0,
         status: saved
           ? workspaceDirHandle
             ? `작업 폴더에 저장됨: ${mp4Name}`
-            : '완료'
+            : 'FHD 내보내기 완료'
           : '저장 취소됨',
         targetRatio: null,
         error: null,
@@ -2034,9 +2072,10 @@ function Editor() {
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
         setExportState({
+          open: true,
           active: false,
           progress: 0,
-          status: '',
+          status: '내보내기가 취소되었습니다.',
           targetRatio: null,
           error: null,
         })
@@ -2044,6 +2083,7 @@ function Editor() {
       }
       setExportState((prev) => ({
         ...prev,
+        open: true,
         active: false,
         error: err instanceof Error ? err.message : String(err),
       }))
@@ -2051,7 +2091,11 @@ function Editor() {
   }
 
   return (
-    <div className="dark flex flex-col h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
+    <div
+      className={`dark flex flex-col h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100 ${
+        exportState.open ? 'pointer-events-none select-none' : ''
+      }`}
+    >
       <input
         ref={videoInputRef}
         type="file"
@@ -2124,11 +2168,6 @@ function Editor() {
             <Film className="w-4 h-4 text-sky-400" />
             <span>Kremble Cut</span>
           </div>
-          {saveFeedback && (
-            <span className="rounded bg-emerald-950/70 border border-emerald-700/50 px-2 py-0.5 text-[11px] text-emerald-300">
-              {saveFeedback}
-            </span>
-          )}
         </div>
 
         {/* Aspect Ratio Switcher */}
@@ -2283,49 +2322,6 @@ function Editor() {
           </Button>
         </div>
       </header>
-
-      {/* Export Progress / Error Banner */}
-      {(exportState.active || exportState.error) && (
-        <div className="px-4 py-2 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between gap-4">
-          {exportState.active ? (
-            <>
-              <div className="flex-1 space-y-1">
-                <div className="flex justify-between text-xs text-zinc-300">
-                  <span>{exportState.status}</span>
-                  <span className="font-mono">
-                    {Math.round(exportState.progress * 100)}%
-                  </span>
-                </div>
-                <Progress value={exportState.progress * 100} className="h-2" />
-              </div>
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                className="border-zinc-700 text-zinc-300"
-                onClick={() => exportAbortRef.current?.abort()}
-              >
-                <X className="w-3.5 h-3.5 mr-1" />
-                취소
-              </Button>
-            </>
-          ) : (
-            <div className="flex items-center justify-between w-full text-xs text-rose-400">
-              <span>내보내기 오류: {exportState.error}</span>
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                onClick={() =>
-                  setExportState((prev) => ({ ...prev, error: null }))
-                }
-              >
-                닫기
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
 
       {/* Autosave Restore / Missing Media Relink Banner */}
       {(pendingProject || relinkNotice) && (
@@ -3847,12 +3843,16 @@ function Editor() {
                   className={`text-xs font-semibold uppercase tracking-wider ${
                     selectedTextClip.isDynamic
                       ? 'text-amber-400'
-                      : 'text-violet-400'
+                      : selectedTextClip.isTimer
+                        ? 'text-emerald-400'
+                        : 'text-violet-400'
                   }`}
                 >
                   {selectedTextClip.isDynamic
                     ? '전체화면 텍스트 설정'
-                    : '캡션 설정'}
+                    : selectedTextClip.isTimer
+                      ? '타이머 초시계 설정'
+                      : '캡션 설정'}
                 </h3>
                 <div className="flex items-center gap-1">
                   <Button
@@ -3908,6 +3908,11 @@ function Editor() {
                   )
                 }
               />
+              {selectedTextClip.isTimer && (
+                <p className="text-[11px] leading-relaxed text-emerald-300/90 bg-emerald-950/30 border border-emerald-800/40 rounded px-2 py-1.5">
+                  클립 시작 위치부터 00:00.00으로 자동 카운트됩니다. &apos;00:00.00초&apos;처럼 앞뒤에 텍스트를 붙여도 동작합니다.
+                </p>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
@@ -4599,6 +4604,7 @@ function Editor() {
         onRemoveGaps={handleRemoveGaps}
         onAddText={handleAddText}
         onAddDynamicText={handleAddDynamicText}
+        onAddTimerText={handleAddTimerText}
         onDeleteSelected={handleDeleteSelected}
         onBeginDrag={pushHistory}
         onMoveVideoClip={(id, nextStart) =>
@@ -4843,6 +4849,88 @@ function Editor() {
         onClose={() => setGuideOpen(false)}
         onStartNewProject={() => setWelcomeOpen(true)}
       />
+
+      {/* FHD Export Blocking Progress Dialog */}
+      <Dialog
+        open={exportState.open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && exportState.active) return
+          setExportState((prev) => ({
+            ...prev,
+            open: nextOpen,
+            error: nextOpen ? prev.error : null,
+          }))
+        }}
+      >
+        <DialogContent
+          showCloseButton={!exportState.active}
+          className="sm:max-w-[440px] bg-zinc-950 border-zinc-800 text-zinc-100"
+        >
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <Download className="w-4 h-4 text-emerald-400" />
+              FHD 내보내기
+            </DialogTitle>
+            <DialogDescription className="text-zinc-400 text-xs">
+              {exportState.active
+                ? '내보내기가 진행 중입니다. 완료 후 다이얼로그를 닫을 때까지 편집할 수 없습니다.'
+                : exportState.error
+                  ? '내보내기 중 오류가 발생했습니다.'
+                  : '내보내기 작업이 종료되었습니다. 닫기를 누르면 편집을 계속할 수 있습니다.'}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 py-1">
+            {exportState.error ? (
+              <div className="rounded-md border border-rose-800/60 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">
+                {exportState.error}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs text-zinc-300">
+                  <span className="truncate pr-2">
+                    {exportState.status || '준비 중...'}
+                  </span>
+                  <span className="font-mono shrink-0 text-emerald-300">
+                    {Math.round(exportState.progress * 100)}%
+                  </span>
+                </div>
+                <Progress value={exportState.progress * 100} className="h-2.5" />
+              </div>
+            )}
+          </div>
+
+          <DialogFooter>
+            {exportState.active ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                onClick={() => exportAbortRef.current?.abort()}
+              >
+                <X className="w-3.5 h-3.5 mr-1" />
+                취소
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                onClick={() =>
+                  setExportState((prev) => ({
+                    ...prev,
+                    open: false,
+                    error: null,
+                  }))
+                }
+              >
+                닫기
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
