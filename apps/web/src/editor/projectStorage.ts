@@ -9,6 +9,7 @@ export interface ProjectAssetManifest {
   width: number
   height: number
   resolutionTag: string
+  relativePath?: string
 }
 
 export interface ProjectFileV1 {
@@ -45,6 +46,7 @@ export function serializeProject(params: {
       width: a.width,
       height: a.height,
       resolutionTag: a.resolutionTag,
+      ...(a.relativePath ? { relativePath: a.relativePath } : {}),
     }),
   )
 
@@ -250,13 +252,111 @@ export async function saveAssetHandle(
   }
 }
 
+export async function computeRelativePath(
+  dirHandle: FileSystemDirectoryHandle | null | undefined,
+  fileHandle: FileSystemFileHandle | null | undefined,
+): Promise<string | undefined> {
+  if (!dirHandle || !fileHandle) return undefined
+  try {
+    const resolved = await (
+      dirHandle as FileSystemDirectoryHandle & {
+        resolve?: (descendant: FileSystemHandle) => Promise<string[] | null>
+      }
+    ).resolve?.(fileHandle)
+    if (resolved && resolved.length > 0) {
+      return resolved.join('/')
+    }
+  } catch {
+    // Unrelated directory or cross-drive handle
+  }
+  return undefined
+}
+
+async function readHandleFileWithPermission(
+  handle: FileSystemFileHandle,
+): Promise<File | null> {
+  const h = handle as FileSystemFileHandle & {
+    queryPermission?: (opts: { mode: 'read' }) => Promise<string>
+    requestPermission?: (opts: { mode: 'read' }) => Promise<string>
+  }
+  try {
+    let perm = h.queryPermission
+      ? await h.queryPermission({ mode: 'read' })
+      : 'granted'
+    if (perm !== 'granted' && h.requestPermission) {
+      perm = await h.requestPermission({ mode: 'read' })
+    }
+    if (perm === 'granted') {
+      return await h.getFile()
+    }
+  } catch {
+    // Ignore inaccessible handle
+  }
+  return null
+}
+
+async function getFileFromRelativePath(
+  dirHandle: FileSystemDirectoryHandle,
+  relPath: string,
+): Promise<FileSystemFileHandle | null> {
+  const parts = relPath.split(/[\\/]+/).filter(Boolean)
+  if (parts.length === 0) return null
+  try {
+    let cur: FileSystemDirectoryHandle = dirHandle
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = await cur.getDirectoryHandle(parts[i])
+    }
+    return await cur.getFileHandle(parts[parts.length - 1])
+  } catch {
+    return null
+  }
+}
+
+export async function saveAssetHandlesForFile(
+  assetId: string,
+  file: Pick<File, 'name' | 'size'>,
+  handle: FileSystemFileHandle,
+): Promise<void> {
+  await Promise.all([
+    saveAssetHandle(assetId, handle),
+    saveAssetHandle(`${file.name}::${file.size}`, handle),
+    saveAssetHandle(`name:${file.name.toLowerCase()}`, handle),
+  ])
+}
+
 export async function resolveSavedAssetFiles(
   manifest: ProjectAssetManifest[],
+  workspaceDirHandle?: FileSystemDirectoryHandle | null,
 ): Promise<Map<string, File>> {
   const result = new Map<string, File>()
-  if (typeof window === 'undefined' || !window.indexedDB || manifest.length === 0) {
+  if (typeof window === 'undefined' || manifest.length === 0) {
     return result
   }
+
+  // 1. Check workspace directory first via relativePath or direct filename
+  if (workspaceDirHandle) {
+    for (const meta of manifest) {
+      const candidates = [
+        ...(meta.relativePath ? [meta.relativePath] : []),
+        meta.name,
+      ]
+      for (const rel of candidates) {
+        const fh = await getFileFromRelativePath(workspaceDirHandle, rel)
+        if (!fh) continue
+        const file = await readHandleFileWithPermission(fh)
+        if (file) {
+          result.set(meta.id, file)
+          break
+        }
+      }
+    }
+  }
+
+  if (!window.indexedDB || result.size === manifest.length) {
+    return result
+  }
+
+  // 2. Check persisted FileSystemFileHandles in IndexedDB
   try {
     const db = await openAutosaveDb()
     const entries: { key: string; handle: FileSystemFileHandle }[] =
@@ -282,34 +382,81 @@ export async function resolveSavedAssetFiles(
     db.close()
 
     for (const meta of manifest) {
+      if (result.has(meta.id)) continue
       const byId = entries.find((e) => e.key === meta.id)
       const bySignature = entries.find(
         (e) => e.key === `${meta.name}::${meta.size}`,
       )
-      const entry = byId ?? bySignature
+      const byName = entries.find(
+        (e) => e.key === `name:${meta.name.toLowerCase()}`,
+      )
+      const entry = byId ?? bySignature ?? byName
       if (!entry) continue
-      const h = entry.handle as FileSystemFileHandle & {
-        queryPermission?: (opts: { mode: 'read' }) => Promise<string>
-        requestPermission?: (opts: { mode: 'read' }) => Promise<string>
-      }
-      try {
-        let perm = h.queryPermission
-          ? await h.queryPermission({ mode: 'read' })
-          : 'granted'
-        if (perm !== 'granted' && h.requestPermission) {
-          perm = await h.requestPermission({ mode: 'read' })
-        }
-        if (perm === 'granted') {
-          const file = await h.getFile()
-          result.set(meta.id, file)
-        }
-      } catch {
-        // Ignore inaccessible handle
+      const file = await readHandleFileWithPermission(entry.handle)
+      if (file) {
+        result.set(meta.id, file)
       }
     }
   } catch {
     // Ignore DB errors
   }
+  return result
+}
+
+export async function resolveAssetsFromDirectory(
+  dirHandle: FileSystemDirectoryHandle,
+  manifest: ProjectAssetManifest[],
+): Promise<Map<string, File>> {
+  const result = new Map<string, File>()
+  if (manifest.length === 0) return result
+
+  type IterableDirHandle = FileSystemDirectoryHandle & {
+    values?: () => AsyncIterable<FileSystemHandle>
+  }
+
+  const collected: { handle: FileSystemFileHandle; file: File }[] = []
+
+  const scanDir = async (dir: FileSystemDirectoryHandle, depth: number) => {
+    const iter = (dir as IterableDirHandle).values?.()
+    if (!iter) return
+    for await (const entry of iter) {
+      if (entry.kind === 'file') {
+        try {
+          const fh = entry as FileSystemFileHandle
+          const file = await fh.getFile()
+          collected.push({ handle: fh, file })
+        } catch {
+          // Skip unreadable file
+        }
+      } else if (entry.kind === 'directory' && depth < 2) {
+        await scanDir(entry as FileSystemDirectoryHandle, depth + 1)
+      }
+    }
+  }
+
+  try {
+    await scanDir(dirHandle, 0)
+  } catch {
+    return result
+  }
+
+  for (const meta of manifest) {
+    const exact = collected.find(
+      (item) =>
+        item.file.name === meta.name &&
+        (meta.size ? item.file.size === meta.size : true),
+    )
+    const byName =
+      exact ??
+      collected.find(
+        (item) => item.file.name.toLowerCase() === meta.name.toLowerCase(),
+      )
+    if (byName) {
+      result.set(meta.id, byName.file)
+      void saveAssetHandlesForFile(meta.id, byName.file, byName.handle)
+    }
+  }
+
   return result
 }
 
