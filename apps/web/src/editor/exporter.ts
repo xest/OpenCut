@@ -33,26 +33,55 @@ export interface ExportOptions {
 async function seekVideo(
   video: HTMLVideoElement,
   targetTime: number,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const clamped = Math.max(0, Math.min(targetTime, video.duration || targetTime))
+  if (signal?.aborted) {
+    throw new DOMException('Export aborted', 'AbortError')
+  }
+  const maxTime =
+    Number.isFinite(video.duration) && video.duration > 0.01
+      ? video.duration - 0.005
+      : targetTime
+  const clamped = Math.max(0, Math.min(targetTime, maxTime))
   if (Math.abs(video.currentTime - clamped) < 0.008 && video.readyState >= 2) {
     return
   }
   await new Promise<void>((resolve, reject) => {
+    let settled = false
+    const timer = window.setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error('비디오 프레임 탐색 시간이 초과되었습니다.'))
+    }, 15000)
+
     const onSeeked = () => {
+      if (settled) return
+      settled = true
       cleanup()
       resolve()
     }
     const onError = () => {
+      if (settled) return
+      settled = true
       cleanup()
       reject(new Error('비디오 프레임 탐색 중 오류가 발생했습니다.'))
     }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new DOMException('Export aborted', 'AbortError'))
+    }
     const cleanup = () => {
+      window.clearTimeout(timer)
       video.removeEventListener('seeked', onSeeked)
       video.removeEventListener('error', onError)
+      signal?.removeEventListener('abort', onAbort)
     }
     video.addEventListener('seeked', onSeeked, { once: true })
     video.addEventListener('error', onError, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
     video.currentTime = clamped
   })
 }
@@ -60,7 +89,11 @@ async function seekVideo(
 async function createHiddenVideo(
   url: string,
   host?: HTMLElement,
+  signal?: AbortSignal,
 ): Promise<HTMLVideoElement> {
+  if (signal?.aborted) {
+    throw new DOMException('Export aborted', 'AbortError')
+  }
   const video = document.createElement('video')
   video.src = url
   video.muted = true
@@ -69,25 +102,68 @@ async function createHiddenVideo(
   if (host) {
     host.appendChild(video)
   }
+  video.load()
+
   await new Promise<void>((resolve, reject) => {
-    const onLoaded = () => {
-      cleanup()
-      resolve()
-    }
-    const onError = () => {
-      cleanup()
-      reject(new Error('비디오 소스를 로드할 수 없습니다.'))
-    }
-    const cleanup = () => {
-      video.removeEventListener('loadeddata', onLoaded)
-      video.removeEventListener('error', onError)
-    }
     if (video.readyState >= 2) {
       resolve()
       return
     }
-    video.addEventListener('loadeddata', onLoaded, { once: true })
+    let settled = false
+    let nudged = false
+    const timer = window.setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error('비디오 소스 로딩 시간이 초과되었습니다.'))
+    }, 20000)
+
+    const onReady = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }
+    const onMetadata = () => {
+      if (settled) return
+      if (video.readyState >= 2) {
+        onReady()
+        return
+      }
+      if (!nudged) {
+        nudged = true
+        try {
+          video.currentTime = 0.001
+        } catch {
+          // Ignore seek errors before ready
+        }
+      }
+    }
+    const onError = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error('비디오 소스를 로드할 수 없습니다.'))
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new DOMException('Export aborted', 'AbortError'))
+    }
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      video.removeEventListener('loadeddata', onReady)
+      video.removeEventListener('canplay', onReady)
+      video.removeEventListener('loadedmetadata', onMetadata)
+      video.removeEventListener('error', onError)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    video.addEventListener('loadeddata', onReady, { once: true })
+    video.addEventListener('canplay', onReady, { once: true })
+    video.addEventListener('loadedmetadata', onMetadata, { once: true })
     video.addEventListener('error', onError, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
   return video
 }
@@ -333,54 +409,54 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
       ? textClips.filter((t) => !hiddenLayerSet.has(t.layer ?? 0))
       : textClips
 
-  // Preload hidden video decoder pool per unique asset (mounted offscreen so browser doesn't throttle)
+  // Lazy LRU video decoder pool (mounted in viewport as 2px low-opacity host so Chromium won't throttle)
   onProgress?.(0.06, '비디오 소스 준비 중...')
-  const POOL_SIZE = 4
+  const POOL_SIZE = 3
+  const MAX_CACHED_ASSETS = 2
   const hiddenHost = document.createElement('div')
   hiddenHost.style.cssText =
-    'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;'
+    'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;z-index:-1;overflow:hidden;'
   document.body.appendChild(hiddenHost)
 
   const videoPools = new Map<string, HTMLVideoElement[]>()
-  if (!videoTrackHidden) {
-    const uniqueAssetIds = new Set(videoClips.map((c) => c.assetId))
-    await Promise.all(
-      Array.from(uniqueAssetIds).map(async (assetId) => {
-        const asset = assets[assetId]
-        if (asset && asset.kind === 'video') {
-          const pool = await Promise.all(
-            Array.from({ length: POOL_SIZE }, () =>
-              createHiddenVideo(asset.url, hiddenHost),
-            ),
-          )
-          videoPools.set(assetId, pool)
-        }
-      }),
-    )
+
+  const disposePool = (pool: HTMLVideoElement[]) => {
+    for (const v of pool) {
+      v.pause()
+      v.removeAttribute('src')
+      v.load()
+      v.remove()
+    }
   }
 
-  // Pre-capture clean-plate background snapshots for object-removal masks
-  const cleanPlates = new Map<string, HTMLCanvasElement>()
-  if (!videoTrackHidden) {
-    for (const clip of videoClips) {
-      for (const mask of clip.masks ?? []) {
-        if (mask.mode !== 'clean-plate') continue
-        const refTime = mask.refSourceTime ?? clip.sourceStart
-        const key = `${clip.assetId}:${refTime.toFixed(2)}`
-        if (cleanPlates.has(key)) continue
-        const v = videoPools.get(clip.assetId)?.[0]
-        if (!v) continue
-        await seekVideo(v, refTime)
-        const snap = document.createElement('canvas')
-        snap.width = v.videoWidth || width
-        snap.height = v.videoHeight || height
-        const sCtx = snap.getContext('2d')
-        if (sCtx) {
-          sCtx.drawImage(v, 0, 0, snap.width, snap.height)
-          cleanPlates.set(key, snap)
-        }
+  const getOrCreatePool = async (
+    assetId: string,
+  ): Promise<HTMLVideoElement[] | null> => {
+    const existing = videoPools.get(assetId)
+    if (existing) {
+      videoPools.delete(assetId)
+      videoPools.set(assetId, existing)
+      return existing
+    }
+    const asset = assets[assetId]
+    if (!asset || asset.kind !== 'video') return null
+
+    if (videoPools.size >= MAX_CACHED_ASSETS) {
+      const oldestKey = videoPools.keys().next().value
+      if (oldestKey !== undefined) {
+        const oldestPool = videoPools.get(oldestKey)
+        videoPools.delete(oldestKey)
+        if (oldestPool) disposePool(oldestPool)
       }
     }
+
+    const pool = await Promise.all(
+      Array.from({ length: POOL_SIZE }, () =>
+        createHiddenVideo(asset.url, hiddenHost, signal),
+      ),
+    )
+    videoPools.set(assetId, pool)
+    return pool
   }
 
   const canvas: HTMLCanvasElement | OffscreenCanvas =
@@ -391,7 +467,10 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
     alpha: false,
     desynchronized: true,
   }) as CanvasRenderingContext2D | null
-  if (!ctx) throw new Error('Canvas 2D 컨텍스트를 생성할 수 없습니다.')
+  if (!ctx) {
+    hiddenHost.remove()
+    throw new Error('Canvas 2D 컨텍스트를 생성할 수 없습니다.')
+  }
 
   const waitForEncoderDrain = () =>
     new Promise<void>((resolve) => {
@@ -411,21 +490,19 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
   type SeekResult = { el: HTMLVideoElement | null; error?: unknown }
   const seekQueue = new Map<number, Promise<SeekResult>>()
 
-  const scheduleFrameSeek = (frameIndex: number) => {
+  const scheduleFrameSeek = (
+    frameIndex: number,
+    assetId: string,
+    pool: HTMLVideoElement[],
+  ) => {
     const t = frameIndex / fps
-    const clip = videoTrackHidden ? null : findActiveVideoClip(videoClips, t)
-    if (!clip) {
-      seekQueue.set(frameIndex, Promise.resolve({ el: null }))
-      return
-    }
-    const pool = videoPools.get(clip.assetId)
-    if (!pool || pool.length === 0) {
-      seekQueue.set(frameIndex, Promise.resolve({ el: null }))
+    const clip = findActiveVideoClip(videoClips, t)
+    if (!clip || clip.assetId !== assetId) {
       return
     }
     const el = pool[frameIndex % POOL_SIZE]
     const sourceTime = clip.sourceStart + (t - clip.timelineStart)
-    const promise = seekVideo(el, sourceTime).then(
+    const promise = seekVideo(el, sourceTime, signal).then(
       () => ({ el }),
       (error: unknown) => ({ el: null, error }),
     )
@@ -433,11 +510,34 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
   }
 
   try {
-    const frameDurationUs = Math.round(1_000_000 / fps)
-    const initialLookahead = Math.min(POOL_SIZE, totalFrames)
-    for (let i = 0; i < initialLookahead; i++) {
-      scheduleFrameSeek(i)
+    // Pre-capture clean-plate background snapshots only for clips that use clean-plate masks
+    const cleanPlates = new Map<string, HTMLCanvasElement>()
+    if (!videoTrackHidden) {
+      for (const clip of videoClips) {
+        for (const mask of clip.masks ?? []) {
+          if (mask.mode !== 'clean-plate') continue
+          const refTime = mask.refSourceTime ?? clip.sourceStart
+          const key = `${clip.assetId}:${refTime.toFixed(2)}`
+          if (cleanPlates.has(key)) continue
+          const pool = await getOrCreatePool(clip.assetId)
+          const v = pool?.[0]
+          if (!v) continue
+          await seekVideo(v, refTime, signal)
+          const snap = document.createElement('canvas')
+          snap.width = v.videoWidth || width
+          snap.height = v.videoHeight || height
+          const sCtx = snap.getContext('2d')
+          if (sCtx) {
+            sCtx.drawImage(v, 0, 0, snap.width, snap.height)
+            cleanPlates.set(key, snap)
+          }
+        }
+      }
     }
+
+    const frameDurationUs = Math.round(1_000_000 / fps)
+    let currentAssetId: string | null = null
+    onProgress?.(0.08, `FHD ${aspectRatio} 인코딩 시작 (0/${totalFrames} 프레임)`)
 
     for (let f = 0; f < totalFrames; f++) {
       if (signal?.aborted) {
@@ -451,14 +551,36 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
         : findActiveVideoClip(videoClips, time)
       const activeTexts = findActiveTextClips(visibleTextClips, time)
 
-      const seekRes = await seekQueue.get(f)!
-      seekQueue.delete(f)
-      if (seekRes.error) {
-        throw seekRes.error instanceof Error
-          ? seekRes.error
-          : new Error(String(seekRes.error))
+      let videoEl: HTMLVideoElement | null = null
+      if (activeClip) {
+        const pool = await getOrCreatePool(activeClip.assetId)
+        if (pool && pool.length > 0) {
+          if (currentAssetId !== activeClip.assetId) {
+            seekQueue.clear()
+            currentAssetId = activeClip.assetId
+          }
+          if (!seekQueue.has(f)) {
+            scheduleFrameSeek(f, activeClip.assetId, pool)
+          }
+          for (let k = 1; k < POOL_SIZE; k++) {
+            const nf = f + k
+            if (nf < totalFrames && !seekQueue.has(nf)) {
+              scheduleFrameSeek(nf, activeClip.assetId, pool)
+            }
+          }
+          const pendingSeek = seekQueue.get(f)
+          seekQueue.delete(f)
+          if (pendingSeek) {
+            const seekRes = await pendingSeek
+            if (seekRes.error) {
+              throw seekRes.error instanceof Error
+                ? seekRes.error
+                : new Error(String(seekRes.error))
+            }
+            videoEl = seekRes.el
+          }
+        }
       }
-      const videoEl = seekRes.el
 
       renderFrame({
         ctx,
@@ -473,10 +595,12 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
         showSafeZone: false,
       })
 
-      // Slot (f % POOL_SIZE) is now free; immediately prefetch frame f + POOL_SIZE
-      const nextLookahead = f + POOL_SIZE
-      if (nextLookahead < totalFrames) {
-        scheduleFrameSeek(nextLookahead)
+      if (activeClip && currentAssetId === activeClip.assetId) {
+        const pool = videoPools.get(activeClip.assetId)
+        const nextLookahead = f + POOL_SIZE
+        if (pool && nextLookahead < totalFrames && !seekQueue.has(nextLookahead)) {
+          scheduleFrameSeek(nextLookahead, activeClip.assetId, pool)
+        }
       }
 
       const frame = new VideoFrame(canvas, {
@@ -495,8 +619,8 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
         await waitForEncoderDrain()
       }
 
-      if (f % 15 === 0 || f === totalFrames - 1) {
-        const pct = 0.08 + (f / totalFrames) * 0.8
+      if (f === 0 || f % 5 === 0 || f === totalFrames - 1) {
+        const pct = 0.08 + ((f + 1) / totalFrames) * 0.8
         onProgress?.(
           pct,
           `FHD ${aspectRatio} 인코딩 중 (${f + 1}/${totalFrames} 프레임)`,
@@ -558,10 +682,7 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
       audioEncoder.close()
     }
     for (const pool of videoPools.values()) {
-      for (const v of pool) {
-        v.src = ''
-        v.load()
-      }
+      disposePool(pool)
     }
     hiddenHost.remove()
   }
