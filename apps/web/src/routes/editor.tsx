@@ -270,6 +270,7 @@ function Editor() {
     status: string
     targetRatio: AspectRatio | null
     error: string | null
+    offerWithoutBgm: boolean
   }>({
     open: false,
     active: false,
@@ -277,6 +278,7 @@ function Editor() {
     status: '',
     targetRatio: null,
     error: null,
+    offerWithoutBgm: false,
   })
   const exportAbortRef = useRef<AbortController | null>(null)
 
@@ -2164,8 +2166,18 @@ function Editor() {
     exportState.active,
   ])
 
-  const handleExport = async (targetRatio: AspectRatio) => {
-    if (videoClips.length === 0 || exportState.open) return
+  const handleExport = async (
+    targetRatio: AspectRatio,
+    opts?: { withoutBgm?: boolean },
+  ) => {
+    const withoutBgm = Boolean(opts?.withoutBgm)
+    if (
+      videoClips.length === 0 ||
+      exportState.active ||
+      (exportState.open && !withoutBgm)
+    ) {
+      return
+    }
     setIsPlaying(false)
     const controller = new AbortController()
     exportAbortRef.current = controller
@@ -2174,9 +2186,12 @@ function Editor() {
       open: true,
       active: true,
       progress: 0,
-      status: '내보내기 준비 중...',
+      status: withoutBgm
+        ? '배경 음악 제거 버전 준비 중...'
+        : '내보내기 준비 중...',
       targetRatio,
       error: null,
+      offerWithoutBgm: false,
     })
 
     // If exporting in a ratio different from current preview, adjust fitMode for export
@@ -2196,18 +2211,20 @@ function Editor() {
         fps: DEFAULT_FPS,
         videoClips: exportClips,
         textClips,
-        musicClip,
+        musicClip: withoutBgm ? null : musicClip,
         assets,
         videoTrackHidden,
         hiddenCaptionLayers,
-        musicTrackMuted,
+        musicTrackMuted: withoutBgm ? true : musicTrackMuted,
         signal: controller.signal,
         onProgress: (progress, status) => {
           setExportState((prev) => ({ ...prev, progress, status }))
         },
       })
 
-      const mp4Name = `${projectBaseName}.mp4`
+      const mp4Name = withoutBgm
+        ? `${projectBaseName}_without_bgm.mp4`
+        : `${projectBaseName}.mp4`
       let saved = false
       if (workspaceDirHandle) {
         saved = await saveFileInDirectory(workspaceDirHandle, mp4Name, blob)
@@ -2223,6 +2240,12 @@ function Editor() {
         )
       }
 
+      const hasActiveBgm = Boolean(
+        musicClip && musicClip.enabled && !musicTrackMuted && musicClip.volume > 0,
+      )
+      const shouldOfferWithoutBgm =
+        saved && targetRatio === '9:16' && !withoutBgm && hasActiveBgm
+
       setExportState({
         open: true,
         active: false,
@@ -2234,6 +2257,7 @@ function Editor() {
           : '저장 취소됨',
         targetRatio: null,
         error: null,
+        offerWithoutBgm: shouldOfferWithoutBgm,
       })
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
@@ -2244,6 +2268,7 @@ function Editor() {
           status: '내보내기가 취소되었습니다.',
           targetRatio: null,
           error: null,
+          offerWithoutBgm: false,
         })
         return
       }
@@ -2252,6 +2277,7 @@ function Editor() {
         open: true,
         active: false,
         error: err instanceof Error ? err.message : String(err),
+        offerWithoutBgm: false,
       }))
     }
   }
@@ -3240,13 +3266,13 @@ function Editor() {
                       <input
                         type="number"
                         min={12}
-                        max={300}
+                        max={500}
                         step={2}
                         value={batchFontSize}
                         onChange={(e) => {
                           const raw = Number(e.target.value)
                           if (!Number.isFinite(raw)) return
-                          const val = Math.max(12, Math.min(300, raw))
+                          const val = Math.max(12, Math.min(500, raw))
                           setTextClips((prev) =>
                             prev.map((t) =>
                               tSet.has(t.id)
@@ -3263,10 +3289,10 @@ function Editor() {
                       />
                     </div>
                     <Slider
-                      min={24}
-                      max={200}
+                      min={12}
+                      max={500}
                       step={2}
-                      value={[Math.max(24, Math.min(200, batchFontSize))]}
+                      value={[Math.max(12, Math.min(500, batchFontSize))]}
                       onValueChange={(raw) => {
                         const val = Array.isArray(raw) ? raw[0] : raw
                         setTextClips((prev) =>
@@ -4176,13 +4202,13 @@ function Editor() {
                     <input
                       type="number"
                       min={12}
-                      max={300}
+                      max={500}
                       step={1}
                       value={selectedTextClip.fontSize}
                       onChange={(e) => {
                         const raw = Number(e.target.value)
                         if (!Number.isFinite(raw)) return
-                        const val = Math.max(12, Math.min(300, raw))
+                        const val = Math.max(12, Math.min(500, raw))
                         setTextClips((prev) =>
                           prev.map((t) =>
                             t.id === selectedTextClip.id
@@ -4201,10 +4227,10 @@ function Editor() {
                   </div>
                 </div>
                 <Slider
-                  min={24}
-                  max={160}
+                  min={12}
+                  max={500}
                   step={2}
-                  value={[selectedTextClip.fontSize]}
+                  value={[Math.max(12, Math.min(500, selectedTextClip.fontSize))]}
                   onValueChange={(raw) => {
                     const val = Array.isArray(raw) ? raw[0] : raw
                     setTextClips((prev) =>
@@ -5058,6 +5084,7 @@ function Editor() {
             ...prev,
             open: nextOpen,
             error: nextOpen ? prev.error : null,
+            offerWithoutBgm: nextOpen ? prev.offerWithoutBgm : false,
           }))
         }}
       >
@@ -5095,6 +5122,16 @@ function Editor() {
                   </span>
                 </div>
                 <Progress value={exportState.progress * 100} className="h-2.5" />
+                {!exportState.active && exportState.offerWithoutBgm && (
+                  <div className="rounded-md border border-amber-700/50 bg-amber-950/30 px-3 py-2.5 text-xs text-amber-200 space-y-1">
+                    <p className="font-medium">
+                      배경 음악을 제거한 버전도 생성할까요?
+                    </p>
+                    <p className="text-[11px] text-amber-300/80 font-mono truncate">
+                      {projectBaseName}_without_bgm.mp4
+                    </p>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -5111,6 +5148,34 @@ function Editor() {
                 <X className="w-3.5 h-3.5 mr-1" />
                 취소
               </Button>
+            ) : exportState.offerWithoutBgm && !exportState.error ? (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                  onClick={() =>
+                    setExportState((prev) => ({
+                      ...prev,
+                      open: false,
+                      error: null,
+                      offerWithoutBgm: false,
+                    }))
+                  }
+                >
+                  닫기
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                  onClick={() => void handleExport('9:16', { withoutBgm: true })}
+                >
+                  <Download className="w-3.5 h-3.5 mr-1" />
+                  배경 음악 제거 버전 생성
+                </Button>
+              </>
             ) : (
               <Button
                 type="button"
@@ -5121,6 +5186,7 @@ function Editor() {
                     ...prev,
                     open: false,
                     error: null,
+                    offerWithoutBgm: false,
                   }))
                 }
               >
