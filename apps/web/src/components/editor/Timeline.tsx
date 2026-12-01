@@ -227,23 +227,47 @@ export function Timeline({
     handleScrub(e.clientX)
   }
 
-  const snapTime = (rawTime: number, kind: 'video' | 'text', id: string) => {
-    const clamped = Math.max(0, rawTime)
-    const snapThreshold = 12 / pxPerSec
+  const getSnapTargets = (
+    kind: 'video' | 'text',
+    id: string,
+    includeSelfTransitionEnd = false,
+  ) => {
     const targets = [0, playhead]
     for (const c of videoClips) {
       if (kind === 'video' && c.id === id) continue
       targets.push(c.timelineStart, c.timelineStart + c.duration)
     }
     for (const t of textClips) {
-      if (kind === 'text' && t.id === id) continue
+      const isSelf = kind === 'text' && t.id === id
+      if (isSelf) {
+        if (includeSelfTransitionEnd && (t.transition ?? 'none') !== 'none') {
+          targets.push(
+            t.timelineStart +
+              Math.max(0.05, t.transitionDuration ?? DEFAULT_TRANSITION_DURATION),
+          )
+        }
+        continue
+      }
       targets.push(t.timelineStart, t.timelineStart + t.duration)
       if ((t.transition ?? 'none') !== 'none') {
         targets.push(
-          t.timelineStart + Math.max(0.05, t.transitionDuration ?? DEFAULT_TRANSITION_DURATION),
+          t.timelineStart +
+            Math.max(0.05, t.transitionDuration ?? DEFAULT_TRANSITION_DURATION),
         )
       }
     }
+    return targets
+  }
+
+  const snapTime = (
+    rawTime: number,
+    kind: 'video' | 'text',
+    id: string,
+    includeSelfTransitionEnd = false,
+  ) => {
+    const clamped = Math.max(0, rawTime)
+    const snapThreshold = 12 / pxPerSec
+    const targets = getSnapTargets(kind, id, includeSelfTransitionEnd)
     let best = clamped
     let bestDist = snapThreshold
     let snapped = false
@@ -257,6 +281,40 @@ export function Timeline({
     }
     setSnapLineTime(snapped ? best : null)
     return best
+  }
+
+  const snapMoveStart = (
+    rawStart: number,
+    duration: number,
+    kind: 'video' | 'text',
+    id: string,
+  ) => {
+    const clampedStart = Math.max(0, rawStart)
+    const rawEnd = clampedStart + duration
+    const snapThreshold = 12 / pxPerSec
+    const targets = getSnapTargets(kind, id, false)
+    let bestStart = clampedStart
+    let bestDist = snapThreshold
+    let snapLine: number | null = null
+    for (const target of targets) {
+      const leftDist = Math.abs(clampedStart - target)
+      if (leftDist < bestDist) {
+        bestStart = target
+        bestDist = leftDist
+        snapLine = target
+      }
+      const rightStart = target - duration
+      if (rightStart >= -1e-6) {
+        const rightDist = Math.abs(rawEnd - target)
+        if (rightDist < bestDist) {
+          bestStart = Math.max(0, rightStart)
+          bestDist = rightDist
+          snapLine = target
+        }
+      }
+    }
+    setSnapLineTime(snapLine)
+    return bestStart
   }
 
   const isClipInMulti = (kind: 'video' | 'text', id: string) =>
@@ -406,13 +464,18 @@ export function Timeline({
       )
       const snappedEnd = Math.max(
         drag.origStart + 0.1,
-        snapTime(rawEnd, 'text', drag.id),
+        snapTime(rawEnd, 'text', drag.id, true),
       )
       onResizeTextClip(drag.id, drag.origStart, snappedEnd - drag.origStart)
       return
     }
 
-    const nextStart = snapTime(drag.origStart + deltaSec, drag.kind, drag.id)
+    const nextStart = snapMoveStart(
+      drag.origStart + deltaSec,
+      drag.duration,
+      drag.kind,
+      drag.id,
+    )
     if (drag.kind === 'video') {
       onMoveVideoClip(drag.id, nextStart)
     } else {
