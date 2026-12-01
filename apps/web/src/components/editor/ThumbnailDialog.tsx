@@ -167,7 +167,7 @@ export function ThumbnailDialog({
     if (!canvas) return
     canvas.width = preset.width
     canvas.height = preset.height
-    const ctx = canvas.getContext('2d')
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
     if (!ctx) return
 
     renderThumbnailFrame({
@@ -232,7 +232,7 @@ export function ThumbnailDialog({
     const outCanvas = document.createElement('canvas')
     outCanvas.width = preset.width
     outCanvas.height = preset.height
-    const ctx = outCanvas.getContext('2d')
+    const ctx = outCanvas.getContext('2d', { willReadFrequently: true })
     if (!ctx) return
 
     renderThumbnailFrame({
