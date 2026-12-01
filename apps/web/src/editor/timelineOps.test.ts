@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatStopwatchTime } from './render'
+import { computeTextTransitionState, formatStopwatchTime } from './render'
 import {
   computeMusicGainAtTime,
   removeGaps,
@@ -104,5 +104,52 @@ describe('timelineOps', () => {
     expect(formatStopwatchTime(1.23)).toBe('00:01.23')
     expect(formatStopwatchTime(65.4)).toBe('01:05.40')
     expect(formatStopwatchTime(600.05)).toBe('10:00.05')
+  })
+
+  it('blends fade-out into the tail of shrink/grow transitions without pausing first', () => {
+    const stayMid = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'stay',
+      elapsed: 1.5,
+    })
+    expect(stayMid.alpha).toBe(1)
+
+    const stayEnd = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'stay',
+      elapsed: 2.5,
+    })
+    expect(stayEnd.alpha).toBe(1)
+    expect(stayEnd.scale).toBeCloseTo(1)
+
+    const fadeEarly = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      elapsed: 1.0,
+    })
+    expect(fadeEarly.alpha).toBe(1)
+    expect(fadeEarly.scale).toBeGreaterThan(1)
+
+    const fadeTail = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      elapsed: 1.5,
+    })
+    expect(fadeTail.eased).toBeLessThan(1)
+    expect(fadeTail.scale).toBeGreaterThan(1)
+    expect(fadeTail.alpha).toBeGreaterThan(0)
+    expect(fadeTail.alpha).toBeLessThan(1)
+
+    const fadeEnd = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      elapsed: 2.0,
+    })
+    expect(fadeEnd.alpha).toBe(0)
   })
 })

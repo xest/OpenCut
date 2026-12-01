@@ -151,6 +151,44 @@ export function formatStopwatchTime(elapsedSec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`
 }
 
+export function computeTextTransitionState(params: {
+  transition: 'shrink' | 'grow'
+  transitionDuration?: number
+  transitionEndBehavior?: 'stay' | 'fade-out'
+  elapsed: number
+}): { eased: number; scale: number; alpha: number } {
+  const dur = Math.max(
+    0.05,
+    params.transitionDuration ?? DEFAULT_TRANSITION_DURATION,
+  )
+  const elapsed = Math.max(0, params.elapsed)
+  const progress = Math.min(1, elapsed / dur)
+  const isFadeOut = params.transitionEndBehavior === 'fade-out'
+
+  // 'stay' uses cubic ease-out to settle cleanly; 'fade-out' uses quadratic ease-out so motion remains active until fade completes
+  const eased = isFadeOut
+    ? 1 - Math.pow(1 - progress, 2)
+    : 1 - Math.pow(1 - progress, 3)
+  const scale =
+    params.transition === 'shrink' ? 2.4 - 1.4 * eased : 0.25 + 0.75 * eased
+
+  let alpha = 1
+  if (isFadeOut) {
+    if (elapsed >= dur) {
+      alpha = 0
+    } else {
+      const fadeStart = 0.55
+      if (progress > fadeStart) {
+        const fadeT = Math.min(1, (progress - fadeStart) / (1 - fadeStart))
+        const smoothFade = fadeT * fadeT * (3 - 2 * fadeT)
+        alpha = 1 - smoothFade
+      }
+    }
+  }
+
+  return { eased, scale, alpha }
+}
+
 export function drawTextClip(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -226,21 +264,23 @@ export function drawTextClip(
     (transition === 'shrink' || transition === 'grow') &&
     currentTime !== undefined
   ) {
-    const dur = Math.max(0.05, clip.transitionDuration ?? DEFAULT_TRANSITION_DURATION)
     const elapsed = Math.max(0, currentTime - clip.timelineStart)
-    const progress = Math.min(1, elapsed / dur)
-    const eased = 1 - Math.pow(1 - progress, 3)
-    const animScale =
-      transition === 'shrink' ? 2.4 - 1.4 * eased : 0.25 + 0.75 * eased
+    const {
+      eased,
+      scale: animScale,
+      alpha,
+    } = computeTextTransitionState({
+      transition,
+      transitionDuration: clip.transitionDuration,
+      transitionEndBehavior: clip.transitionEndBehavior,
+      elapsed,
+    })
 
-    if (clip.transitionEndBehavior === 'fade-out' && elapsed > dur) {
-      const fadeDur = 0.3
-      const fadeProgress = Math.min(1, (elapsed - dur) / fadeDur)
-      const alpha = 1 - fadeProgress
-      if (alpha <= 0.005) {
-        ctx.restore()
-        return
-      }
+    if (alpha <= 0.005) {
+      ctx.restore()
+      return
+    }
+    if (alpha < 1) {
       ctx.globalAlpha = alpha
     }
 
@@ -686,7 +726,7 @@ export function sampleVideoFrameColorHex(
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
-  const ctx = canvas.getContext('2d')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) return null
   ctx.fillStyle = '#000000'
   ctx.fillRect(0, 0, width, height)
