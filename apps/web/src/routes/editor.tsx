@@ -61,10 +61,12 @@ import {
   parseProjectJson,
   resolveAssetsFromDirectory,
   resolveSavedAssetFiles,
+  resolveWorkspaceDirHandle,
   saveAssetHandlesForFile,
   saveBlobWithPicker,
   saveFileInDirectory,
   saveProjectWithHandle,
+  saveWorkspaceDirHandle,
   serializeProject,
   type ProjectFileV1,
 } from '#/editor/projectStorage'
@@ -731,6 +733,7 @@ function Editor() {
         )
         await writable.close()
         setWorkspaceDirHandle(dirHandle)
+        void saveWorkspaceDirHandle(fileHandle.name, dirHandle)
         projectFileHandleRef.current = fileHandle
         setProjectFileName(fileHandle.name)
       } catch (err) {
@@ -777,6 +780,9 @@ function Editor() {
       if (res.handle) {
         projectFileHandleRef.current = res.handle
         setProjectFileName(res.handle.name)
+        if (workspaceDirHandle) {
+          void saveWorkspaceDirHandle(res.handle.name, workspaceDirHandle)
+        }
       }
     },
     [
@@ -794,6 +800,10 @@ function Editor() {
   const handleOpenProjectWithPicker = useCallback(async () => {
     const win = window as Window & {
       showOpenFilePicker?: (opts?: unknown) => Promise<FileSystemFileHandle[]>
+      showDirectoryPicker?: (opts?: {
+        mode?: 'read' | 'readwrite'
+        startIn?: FileSystemHandle | string
+      }) => Promise<FileSystemDirectoryHandle>
     }
     if (typeof win.showOpenFilePicker === 'function') {
       try {
@@ -817,9 +827,33 @@ function Editor() {
         projectFileHandleRef.current = handle
         setProjectFileName(file.name)
         setPendingIsAutosave(false)
+
+        let nextDir = await resolveWorkspaceDirHandle(file.name, handle)
+        if (!nextDir && typeof win.showDirectoryPicker === 'function') {
+          try {
+            nextDir = await win.showDirectoryPicker({
+              mode: 'readwrite',
+              startIn: handle,
+            })
+            void saveWorkspaceDirHandle(file.name, nextDir)
+          } catch (dirErr) {
+            if ((dirErr as Error).name !== 'AbortError') {
+              try {
+                nextDir = await win.showDirectoryPicker({ mode: 'readwrite' })
+                void saveWorkspaceDirHandle(file.name, nextDir)
+              } catch {
+                // Continue without directory handle if user cancels
+              }
+            }
+          }
+        }
+        if (nextDir) {
+          setWorkspaceDirHandle(nextDir)
+        }
+
         const resolved = await resolveSavedAssetFiles(
           parsed.assets,
-          workspaceDirHandle,
+          nextDir ?? workspaceDirHandle,
         )
         pendingRelinkMapRef.current = new Map(resolved)
         applyRestoredProject(parsed, pendingRelinkMapRef.current, false)
@@ -840,9 +874,13 @@ function Editor() {
         const parsed = parseProjectJson(raw)
         setProjectFileName(file.name)
         setPendingIsAutosave(false)
+        const nextDir = await resolveWorkspaceDirHandle(file.name)
+        if (nextDir) {
+          setWorkspaceDirHandle(nextDir)
+        }
         const resolved = await resolveSavedAssetFiles(
           parsed.assets,
-          workspaceDirHandle,
+          nextDir ?? workspaceDirHandle,
         )
         pendingRelinkMapRef.current = new Map(resolved)
         applyRestoredProject(parsed, pendingRelinkMapRef.current, false)
@@ -2181,6 +2219,7 @@ function Editor() {
           'MP4 비디오 파일',
           'video/mp4',
           ['.mp4'],
+          projectFileHandleRef.current,
         )
       }
 
@@ -4923,6 +4962,7 @@ function Editor() {
         videoClip={activeVideoClip}
         activeTexts={activeTextClips}
         workspaceDirHandle={workspaceDirHandle}
+        projectFileHandle={projectFileHandleRef.current}
         projectBaseName={projectBaseName}
       />
 
@@ -4991,7 +5031,7 @@ function Editor() {
                 className="h-10 border-zinc-700 bg-zinc-900/70 hover:bg-zinc-800 text-zinc-300 text-xs"
                 onClick={() => {
                   setWelcomeOpen(false)
-                  projectInputRef.current?.click()
+                  void handleOpenProjectWithPicker()
                 }}
               >
                 <FolderOpen className="w-4 h-4 mr-1.5 text-emerald-400" />

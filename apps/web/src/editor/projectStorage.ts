@@ -73,6 +73,7 @@ export async function saveBlobWithPicker(
   description: string,
   mime: string,
   extensions: string[],
+  startIn?: FileSystemHandle | null,
 ): Promise<boolean> {
   const win = window as Window & {
     showSaveFilePicker?: (opts?: unknown) => Promise<{
@@ -83,11 +84,27 @@ export async function saveBlobWithPicker(
     }>
   }
   if (typeof win.showSaveFilePicker === 'function') {
+    const pickerTypes = [{ description, accept: { [mime]: extensions } }]
     try {
-      const handle = await win.showSaveFilePicker({
-        suggestedName,
-        types: [{ description, accept: { [mime]: extensions } }],
-      })
+      let handle: {
+        createWritable: () => Promise<{
+          write: (data: Blob) => Promise<void>
+          close: () => Promise<void>
+        }>
+      }
+      try {
+        handle = await win.showSaveFilePicker({
+          suggestedName,
+          ...(startIn ? { startIn } : {}),
+          types: pickerTypes,
+        })
+      } catch (innerErr) {
+        if ((innerErr as Error).name === 'AbortError') throw innerErr
+        handle = await win.showSaveFilePicker({
+          suggestedName,
+          types: pickerTypes,
+        })
+      }
       const writable = await handle.createWritable()
       await writable.write(blob)
       await writable.close()
@@ -460,12 +477,123 @@ export async function resolveAssetsFromDirectory(
   return result
 }
 
+async function ensureDirReadWritePermission(
+  dirHandle: FileSystemDirectoryHandle,
+): Promise<boolean> {
+  const h = dirHandle as FileSystemDirectoryHandle & {
+    queryPermission?: (opts: { mode: 'readwrite' }) => Promise<string>
+    requestPermission?: (opts: { mode: 'readwrite' }) => Promise<string>
+  }
+  try {
+    let perm = h.queryPermission
+      ? await h.queryPermission({ mode: 'readwrite' })
+      : 'granted'
+    if (perm !== 'granted' && h.requestPermission) {
+      perm = await h.requestPermission({ mode: 'readwrite' })
+    }
+    return perm === 'granted'
+  } catch {
+    return false
+  }
+}
+
+export async function saveWorkspaceDirHandle(
+  projectFileName: string,
+  dirHandle: FileSystemDirectoryHandle,
+): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return
+  try {
+    const db = await openAutosaveDb()
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(HANDLE_STORE, 'readwrite')
+      const store = tx.objectStore(HANDLE_STORE)
+      if (projectFileName.trim()) {
+        store.put(dirHandle, `workspace-file:${projectFileName.trim().toLowerCase()}`)
+      }
+      store.put(dirHandle, `workspace-dir:${dirHandle.name.toLowerCase()}`)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+    db.close()
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function resolveWorkspaceDirHandle(
+  projectFileName: string,
+  projectFileHandle?: FileSystemFileHandle | null,
+): Promise<FileSystemDirectoryHandle | null> {
+  if (typeof window === 'undefined' || !window.indexedDB) return null
+  try {
+    const db = await openAutosaveDb()
+    const entries: { key: string; handle: FileSystemDirectoryHandle }[] =
+      await new Promise((resolve) => {
+        const tx = db.transaction(HANDLE_STORE, 'readonly')
+        const store = tx.objectStore(HANDLE_STORE)
+        const out: { key: string; handle: FileSystemDirectoryHandle }[] = []
+        const req = store.openCursor()
+        req.onsuccess = () => {
+          const cursor = req.result
+          if (cursor) {
+            const key = String(cursor.key)
+            if (
+              key.startsWith('workspace-file:') ||
+              key.startsWith('workspace-dir:')
+            ) {
+              out.push({
+                key,
+                handle: cursor.value as FileSystemDirectoryHandle,
+              })
+            }
+            cursor.continue()
+          } else {
+            resolve(out)
+          }
+        }
+        req.onerror = () => resolve([])
+      })
+    db.close()
+
+    if (projectFileHandle) {
+      for (const entry of entries) {
+        try {
+          const resolved = await (
+            entry.handle as FileSystemDirectoryHandle & {
+              resolve?: (descendant: FileSystemHandle) => Promise<string[] | null>
+            }
+          ).resolve?.(projectFileHandle)
+          if (resolved && resolved.length > 0) {
+            if (await ensureDirReadWritePermission(entry.handle)) {
+              return entry.handle
+            }
+          }
+        } catch {
+          // Ignore inaccessible or unrelated directory handle
+        }
+      }
+    }
+
+    const byName = entries.find(
+      (e) => e.key === `workspace-file:${projectFileName.trim().toLowerCase()}`,
+    )
+    if (byName && (await ensureDirReadWritePermission(byName.handle))) {
+      return byName.handle
+    }
+  } catch {
+    // Ignore DB errors
+  }
+  return null
+}
+
 export async function saveFileInDirectory(
   dirHandle: FileSystemDirectoryHandle,
   fileName: string,
   blob: Blob,
 ): Promise<boolean> {
   try {
+    const granted = await ensureDirReadWritePermission(dirHandle)
+    if (!granted) return false
     const fileHandle = await dirHandle.getFileHandle(fileName, { create: true })
     const writable = await fileHandle.createWritable()
     await writable.write(blob)

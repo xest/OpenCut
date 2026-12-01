@@ -11,7 +11,7 @@ import {
 } from '#/components/ui/dialog'
 import { Label } from '#/components/ui/label'
 import { Slider } from '#/components/ui/slider'
-import { saveFileInDirectory } from '#/editor/projectStorage'
+import { saveBlobWithPicker, saveFileInDirectory } from '#/editor/projectStorage'
 import {
   renderThumbnailFrame,
   sampleVideoFrameColorHex,
@@ -46,6 +46,7 @@ interface ThumbnailDialogProps {
   videoClip: VideoClip | null
   activeTexts: TextClip[]
   workspaceDirHandle?: FileSystemDirectoryHandle | null
+  projectFileHandle?: FileSystemFileHandle | null
   projectBaseName?: string
 }
 
@@ -60,6 +61,7 @@ export function ThumbnailDialog({
   videoClip,
   activeTexts,
   workspaceDirHandle = null,
+  projectFileHandle = null,
   projectBaseName = 'kremble',
 }: ThumbnailDialogProps) {
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -266,12 +268,18 @@ export function ThumbnailDialog({
             return
           }
         }
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = fileName
-        a.click()
-        URL.revokeObjectURL(url)
+        const ok = await saveBlobWithPicker(
+          blob,
+          fileName,
+          'PNG 이미지',
+          'image/png',
+          ['.png'],
+          projectFileHandle,
+        )
+        if (ok) {
+          setSavedNotice(`저장됨: ${fileName}`)
+          window.setTimeout(() => setSavedNotice(null), 2200)
+        }
       },
       mime,
     )
