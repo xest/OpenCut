@@ -3,16 +3,23 @@ import {
   type AspectRatio,
   type NineGridPosition,
   type TextClip,
+  type TextTransitionType,
   type ThumbnailOptions,
   type VideoClip,
 } from './types'
+
+export type VideoDrawableSource =
+  | HTMLVideoElement
+  | HTMLCanvasElement
+  | ImageBitmap
+  | VideoFrame
 
 export interface RenderFrameParams {
   ctx: CanvasRenderingContext2D
   width: number
   height: number
   aspectRatio: AspectRatio
-  videoElement: HTMLVideoElement | HTMLCanvasElement | ImageBitmap | null
+  videoElement: VideoDrawableSource | null
   videoClip: VideoClip | null
   activeTexts: TextClip[]
   cleanPlates?: Map<string, HTMLCanvasElement>
@@ -78,13 +85,21 @@ export function drawVideoFrame(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  source: HTMLVideoElement | HTMLCanvasElement | ImageBitmap,
+  source: VideoDrawableSource,
   clip: VideoClip,
 ) {
   const srcW =
-    source instanceof HTMLVideoElement ? source.videoWidth : source.width
+    source instanceof HTMLVideoElement
+      ? source.videoWidth
+      : 'displayWidth' in source
+        ? source.displayWidth
+        : source.width
   const srcH =
-    source instanceof HTMLVideoElement ? source.videoHeight : source.height
+    source instanceof HTMLVideoElement
+      ? source.videoHeight
+      : 'displayHeight' in source
+        ? source.displayHeight
+        : source.height
 
   if (!srcW || !srcH) return
 
@@ -151,12 +166,24 @@ export function formatStopwatchTime(elapsedSec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`
 }
 
+export interface TextTransitionState {
+  eased: number
+  scale: number
+  alpha: number
+  rotationRad: number
+  offsetXFactor: number
+  offsetYFactor: number
+  blurFactor: number
+  letterSpacingFactor: number
+  wipeProgress: number
+}
+
 export function computeTextTransitionState(params: {
-  transition: 'shrink' | 'grow'
+  transition: Exclude<TextTransitionType, 'none'>
   transitionDuration?: number
   transitionEndBehavior?: 'stay' | 'fade-out'
   elapsed: number
-}): { eased: number; scale: number; alpha: number } {
+}): TextTransitionState {
   const dur = Math.max(
     0.05,
     params.transitionDuration ?? DEFAULT_TRANSITION_DURATION,
@@ -169,24 +196,98 @@ export function computeTextTransitionState(params: {
   const eased = isFadeOut
     ? 1 - Math.pow(1 - progress, 2)
     : 1 - Math.pow(1 - progress, 3)
-  const scale =
-    params.transition === 'shrink' ? 2.4 - 1.4 * eased : 0.25 + 0.75 * eased
 
   let alpha = 1
   if (isFadeOut) {
     if (elapsed >= dur) {
       alpha = 0
     } else {
-      const fadeStart = 0.55
-      if (progress > fadeStart) {
-        const fadeT = Math.min(1, (progress - fadeStart) / (1 - fadeStart))
-        const smoothFade = fadeT * fadeT * (3 - 2 * fadeT)
-        alpha = 1 - smoothFade
-      }
+      const smoothFade = progress * progress * (3 - 2 * progress)
+      alpha = 1 - smoothFade
     }
   }
 
-  return { eased, scale, alpha }
+  let scale = 1
+  let rotationRad = 0
+  let offsetXFactor = 0
+  let offsetYFactor = 0
+  let blurFactor = 0
+  let letterSpacingFactor = 0
+  let wipeProgress = 1
+
+  switch (params.transition) {
+    case 'shrink':
+      scale = 2.4 - 1.4 * eased
+      break
+    case 'grow':
+      scale = 0.25 + 0.75 * eased
+      break
+    case 'slide':
+      scale = 1
+      break
+    case 'pop': {
+      const c1 = 2.2
+      const c3 = c1 + 1
+      const t = progress - 1
+      const backOut = 1 + c3 * t * t * t + c1 * t * t
+      scale = 0.2 + 0.8 * backOut
+      break
+    }
+    case 'slam': {
+      if (progress < 0.35) {
+        const lp = progress / 0.35
+        scale = 3.2 - 2.2 * (lp * lp)
+      } else if (progress < 0.7) {
+        const sp = (progress - 0.35) / 0.35
+        const decay = 1 - sp
+        offsetXFactor = Math.sin(sp * Math.PI * 6) * 0.22 * decay
+        offsetYFactor = Math.cos(sp * Math.PI * 5) * 0.16 * decay
+      }
+      break
+    }
+    case 'wipe': {
+      const revealEnd = isFadeOut ? 0.65 : 1.0
+      const rp = Math.min(1, progress / revealEnd)
+      wipeProgress = 1 - Math.pow(1 - rp, 2)
+      break
+    }
+    case 'tracking':
+      letterSpacingFactor = isFadeOut
+        ? 0.45 * (progress * progress)
+        : 0.55 * (1 - eased)
+      break
+    case 'blur-in':
+      if (isFadeOut) {
+        if (progress < 0.45) {
+          const bp = 1 - progress / 0.45
+          blurFactor = 0.28 * bp * bp
+        } else if (progress > 0.55) {
+          const bp = (progress - 0.55) / 0.45
+          blurFactor = 0.34 * bp * bp
+        }
+      } else {
+        blurFactor = 0.32 * (1 - eased)
+      }
+      break
+    case 'tilt': {
+      const deg = -8 * (1 - eased)
+      rotationRad = (deg * Math.PI) / 180
+      scale = 1.25 - 0.25 * eased
+      break
+    }
+  }
+
+  return {
+    eased,
+    scale,
+    alpha,
+    rotationRad,
+    offsetXFactor,
+    offsetYFactor,
+    blurFactor,
+    letterSpacingFactor,
+    wipeProgress,
+  }
 }
 
 export function drawTextClip(
@@ -229,8 +330,27 @@ export function drawTextClip(
   )
   const padY = clip.backgroundColor ? fontSize * 0.28 : 0
 
+  const transition = clip.transition ?? 'none'
+  const tState =
+    transition !== 'none' && currentTime !== undefined
+      ? computeTextTransitionState({
+          transition,
+          transitionDuration: clip.transitionDuration,
+          transitionEndBehavior: clip.transitionEndBehavior,
+          elapsed: Math.max(0, currentTime - clip.timelineStart),
+        })
+      : null
+
+  if (tState && tState.alpha <= 0.005) {
+    ctx.restore()
+    return
+  }
+
+  const letterSpacingPx = tState ? tState.letterSpacingFactor * fontSize : 0
   const useFastLineDraw =
-    !clip.isTimer && Object.keys(clip.charColors).length === 0
+    !clip.isTimer &&
+    Math.abs(letterSpacingPx) < 0.05 &&
+    Object.keys(clip.charColors).length === 0
 
   // Measure each line first so 9-grid and background box stay exact
   const digitAdvance = clip.isTimer ? ctx.measureText('8').width : 0
@@ -239,11 +359,15 @@ export function drawTextClip(
       return ctx.measureText(line).width
     }
     let w = 0
-    for (const ch of line) {
+    for (let idx = 0; idx < line.length; idx++) {
+      const ch = line[idx]
       w +=
         clip.isTimer && ch >= '0' && ch <= '9'
           ? digitAdvance
           : ctx.measureText(ch).width
+      if (idx < line.length - 1) {
+        w += letterSpacingPx
+      }
     }
     return w
   })
@@ -259,29 +383,9 @@ export function drawTextClip(
 
   let anchorX = clip.x * width
 
-  const transition = clip.transition ?? 'none'
-  if (
-    (transition === 'shrink' || transition === 'grow') &&
-    currentTime !== undefined
-  ) {
-    const elapsed = Math.max(0, currentTime - clip.timelineStart)
-    const {
-      eased,
-      scale: animScale,
-      alpha,
-    } = computeTextTransitionState({
-      transition,
-      transitionDuration: clip.transitionDuration,
-      transitionEndBehavior: clip.transitionEndBehavior,
-      elapsed,
-    })
-
-    if (alpha <= 0.005) {
-      ctx.restore()
-      return
-    }
-    if (alpha < 1) {
-      ctx.globalAlpha = alpha
+  if (tState) {
+    if (tState.alpha < 1) {
+      ctx.globalAlpha = tState.alpha
     }
 
     let centerX = anchorX
@@ -301,8 +405,8 @@ export function drawTextClip(
         maxLineWidth,
         totalHeight + padY * 2,
       )
-      centerX = startCenter.cx + (endCenter.cx - startCenter.cx) * eased
-      anchorY = startCenter.cy + (endCenter.cy - startCenter.cy) * eased
+      centerX = startCenter.cx + (endCenter.cx - startCenter.cx) * tState.eased
+      anchorY = startCenter.cy + (endCenter.cy - startCenter.cy) * tState.eased
       anchorX =
         clip.align === 'left'
           ? centerX - maxLineWidth / 2
@@ -311,9 +415,42 @@ export function drawTextClip(
             : centerX
     }
 
-    ctx.translate(centerX, anchorY)
-    ctx.scale(animScale, animScale)
+    const shakeX = tState.offsetXFactor * fontSize
+    const shakeY = tState.offsetYFactor * fontSize
+
+    ctx.translate(centerX + shakeX, anchorY + shakeY)
+    if (tState.rotationRad !== 0) {
+      ctx.rotate(tState.rotationRad)
+    }
+    if (tState.scale !== 1) {
+      ctx.scale(tState.scale, tState.scale)
+    }
     ctx.translate(-centerX, -anchorY)
+
+    if (tState.wipeProgress < 0.999) {
+      const bgPadX = clip.backgroundColor ? fontSize * 0.45 : 0
+      const bgPadY = clip.backgroundColor ? fontSize * 0.28 : 0
+      const strokePad = Math.max(
+        fontSize * 0.35,
+        clip.strokeWidth * unitScale * 2 + 8,
+      )
+      let blockLeft = anchorX - maxLineWidth / 2 - bgPadX - strokePad
+      if (clip.align === 'left') blockLeft = anchorX - bgPadX - strokePad
+      if (clip.align === 'right') {
+        blockLeft = anchorX - maxLineWidth - bgPadX - strokePad
+      }
+      const blockW = maxLineWidth + (bgPadX + strokePad) * 2
+      const blockTop = anchorY - totalHeight / 2 - bgPadY - strokePad
+      const blockH = totalHeight + (bgPadY + strokePad) * 2
+      ctx.beginPath()
+      ctx.rect(blockLeft, blockTop, Math.max(0, blockW * tState.wipeProgress), blockH)
+      ctx.clip()
+    }
+
+    const blurPx = tState.blurFactor * fontSize
+    if (blurPx > 0.2) {
+      ctx.filter = `blur(${blurPx.toFixed(1)}px)`
+    }
   }
 
   const startY = anchorY - totalHeight / 2 + lineHeight / 2
@@ -380,7 +517,7 @@ export function drawTextClip(
       ctx.fillStyle = color
       ctx.fillText(ch, drawX, y)
 
-      cursorX += chW
+      cursorX += chW + (i < line.length - 1 ? letterSpacingPx : 0)
       globalCharIndex++
     }
     // Account for '\n' character index
@@ -423,7 +560,7 @@ export function drawVideoMasks(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  videoElement: HTMLVideoElement | HTMLCanvasElement | ImageBitmap | null,
+  videoElement: VideoDrawableSource | null,
   clip: VideoClip,
   cleanPlates?: Map<string, HTMLCanvasElement>,
 ) {
@@ -550,6 +687,10 @@ export function renderFrame(params: RenderFrameParams) {
   } = params
 
   ctx.save()
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.globalAlpha = 1
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.filter = 'none'
   ctx.fillStyle = '#000000'
   ctx.fillRect(0, 0, width, height)
 
@@ -763,7 +904,7 @@ export function renderThumbnailFrame(params: {
   width: number
   height: number
   aspectRatio: AspectRatio
-  videoElement: HTMLVideoElement | HTMLCanvasElement | ImageBitmap | null
+  videoElement: VideoDrawableSource | null
   videoClip: VideoClip | null
   activeTexts: TextClip[]
   currentTime?: number
@@ -784,6 +925,10 @@ export function renderThumbnailFrame(params: {
   } = params
 
   ctx.save()
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.globalAlpha = 1
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.filter = 'none'
   ctx.fillStyle = '#000000'
   ctx.fillRect(0, 0, width, height)
 

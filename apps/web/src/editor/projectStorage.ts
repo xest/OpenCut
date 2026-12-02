@@ -27,6 +27,8 @@ const AUTOSAVE_DB_NAME = 'myopencut_db'
 const AUTOSAVE_STORE = 'autosave'
 const HANDLE_STORE = 'handles'
 const AUTOSAVE_KEY = 'latest_project_v1'
+const LAST_WORKSPACE_DIR_KEY = 'workspace-last'
+const LAST_PROJECT_FILE_KEY = 'project-file-last'
 
 export function serializeProject(params: {
   aspectRatio: AspectRatio
@@ -129,7 +131,7 @@ export async function saveProjectWithHandle(
   project: ProjectFileV1,
   existingHandle: FileSystemFileHandle | null,
   forceSaveAs = false,
-  startInDir?: FileSystemDirectoryHandle | null,
+  startInDir?: FileSystemHandle | null,
   currentFileName?: string | null,
 ): Promise<{
   saved: boolean
@@ -160,7 +162,7 @@ export async function saveProjectWithHandle(
   if (typeof win.showSaveFilePicker === 'function') {
     const pickerTypes = [
       {
-        description: 'Kremble Cut 프로젝트 파일',
+        description: 'KrembleCut 프로젝트 파일',
         accept: { 'application/json': ['.json'] },
       },
     ]
@@ -210,7 +212,7 @@ export async function downloadProjectJson(
   return saveBlobWithPicker(
     blob,
     filename ?? `project-${stamp}.json`,
-    'Kremble Cut 프로젝트 파일',
+    'KrembleCut 프로젝트 파일',
     'application/json',
     ['.json'],
   )
@@ -219,7 +221,7 @@ export async function downloadProjectJson(
 export function parseProjectJson(raw: string): ProjectFileV1 {
   const data = JSON.parse(raw) as Partial<ProjectFileV1>
   if (data.version !== 1 || !Array.isArray(data.videoClips)) {
-    throw new Error('올바른 Kremble Cut 프로젝트 파일(.json)이 아닙니다.')
+    throw new Error('올바른 KrembleCut 프로젝트 파일(.json)이 아닙니다.')
   }
   return {
     version: 1,
@@ -511,12 +513,81 @@ export async function saveWorkspaceDirHandle(
         store.put(dirHandle, `workspace-file:${projectFileName.trim().toLowerCase()}`)
       }
       store.put(dirHandle, `workspace-dir:${dirHandle.name.toLowerCase()}`)
+      store.put(dirHandle, LAST_WORKSPACE_DIR_KEY)
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
     })
     db.close()
   } catch {
     // Ignore storage errors
+  }
+}
+
+export async function saveLastProjectFileHandle(
+  handle: FileSystemFileHandle,
+): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return
+  try {
+    const db = await openAutosaveDb()
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(HANDLE_STORE, 'readwrite')
+      tx.objectStore(HANDLE_STORE).put(handle, LAST_PROJECT_FILE_KEY)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+    db.close()
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function loadLastWorkspaceStartIn(): Promise<FileSystemHandle | null> {
+  if (typeof window === 'undefined' || !window.indexedDB) return null
+  try {
+    const db = await openAutosaveDb()
+    const entries: { key: string; handle: FileSystemHandle }[] =
+      await new Promise((resolve) => {
+        const tx = db.transaction(HANDLE_STORE, 'readonly')
+        const store = tx.objectStore(HANDLE_STORE)
+        const out: { key: string; handle: FileSystemHandle }[] = []
+        const req = store.openCursor()
+        req.onsuccess = () => {
+          const cursor = req.result
+          if (cursor) {
+            const key = String(cursor.key)
+            if (
+              key === LAST_WORKSPACE_DIR_KEY ||
+              key === LAST_PROJECT_FILE_KEY ||
+              key.startsWith('workspace-dir:') ||
+              key.startsWith('workspace-file:')
+            ) {
+              out.push({
+                key,
+                handle: cursor.value as FileSystemHandle,
+              })
+            }
+            cursor.continue()
+          } else {
+            resolve(out)
+          }
+        }
+        req.onerror = () => resolve([])
+      })
+    db.close()
+
+    const byLastDir = entries.find((e) => e.key === LAST_WORKSPACE_DIR_KEY)
+    if (byLastDir?.handle) return byLastDir.handle
+
+    const byLastFile = entries.find((e) => e.key === LAST_PROJECT_FILE_KEY)
+    if (byLastFile?.handle) return byLastFile.handle
+
+    const fallbackDir = entries.find(
+      (e) =>
+        e.key.startsWith('workspace-dir:') || e.key.startsWith('workspace-file:'),
+    )
+    return fallbackDir?.handle ?? null
+  } catch {
+    return null
   }
 }
 

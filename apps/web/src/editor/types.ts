@@ -66,6 +66,18 @@ export interface VideoClip {
   aiAmbienceBlend?: number // 0 to 1, default 0
 }
 
+export type TextTransitionType =
+  | 'none'
+  | 'shrink'
+  | 'grow'
+  | 'slide'
+  | 'pop'
+  | 'slam'
+  | 'wipe'
+  | 'tracking'
+  | 'blur-in'
+  | 'tilt'
+
 export interface TextClip {
   id: string
   text: string
@@ -85,7 +97,7 @@ export interface TextClip {
   align: 'left' | 'center' | 'right'
   isDynamic?: boolean
   isTimer?: boolean
-  transition?: 'none' | 'shrink' | 'grow'
+  transition?: TextTransitionType
   transitionDuration?: number // seconds, default 2
   transitionStartPos?: NineGridPosition
   transitionEndPos?: NineGridPosition

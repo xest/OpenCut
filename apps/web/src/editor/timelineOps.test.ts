@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import { computeTextTransitionState, formatStopwatchTime } from './render'
 import {
+  TIMELINE_ZOOM_LEVELS,
   computeMusicGainAtTime,
+  extractRangeLinked,
+  getNearestZoomIndex,
   removeGaps,
   splitClipAtTime,
+  stepTimelineZoom,
   trimClipLeft,
   trimClipRight,
 } from './timelineOps'
-import type { MusicClip, VideoClip } from './types'
+import type { MusicClip, TextClip, VideoClip } from './types'
 
 function makeClip(overrides: Partial<VideoClip> = {}): VideoClip {
   return {
@@ -128,10 +132,20 @@ describe('timelineOps', () => {
       transition: 'shrink',
       transitionDuration: 2,
       transitionEndBehavior: 'fade-out',
+      elapsed: 0.5,
+    })
+    // p = 0.25 -> smoothstep = 3*(0.25^2) - 2*(0.25^3) = 0.15625 -> alpha = 0.84375
+    expect(fadeEarly.alpha).toBeCloseTo(0.84375)
+    expect(fadeEarly.scale).toBeGreaterThan(1)
+
+    const fadeMid = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
       elapsed: 1.0,
     })
-    expect(fadeEarly.alpha).toBe(1)
-    expect(fadeEarly.scale).toBeGreaterThan(1)
+    // p = 0.5 -> alpha = 0.5
+    expect(fadeMid.alpha).toBeCloseTo(0.5)
 
     const fadeTail = computeTextTransitionState({
       transition: 'shrink',
@@ -141,8 +155,8 @@ describe('timelineOps', () => {
     })
     expect(fadeTail.eased).toBeLessThan(1)
     expect(fadeTail.scale).toBeGreaterThan(1)
-    expect(fadeTail.alpha).toBeGreaterThan(0)
-    expect(fadeTail.alpha).toBeLessThan(1)
+    // p = 0.75 -> smoothstep = 0.84375 -> alpha = 0.15625
+    expect(fadeTail.alpha).toBeCloseTo(0.15625)
 
     const fadeEnd = computeTextTransitionState({
       transition: 'shrink',
@@ -151,5 +165,163 @@ describe('timelineOps', () => {
       elapsed: 2.0,
     })
     expect(fadeEnd.alpha).toBe(0)
+  })
+
+  it('extracts middle range across video and linked text clips and ripples right clips left', () => {
+    const makeText = (id: string, timelineStart: number, duration: number): TextClip => ({
+      id,
+      text: id,
+      defaultColor: '#FFFFFF',
+      charColors: {},
+      fontSize: 64,
+      fontWeight: 700,
+      strokeColor: '#000000',
+      strokeWidth: 6,
+      backgroundColor: '',
+      timelineStart,
+      duration,
+      x: 0.5,
+      y: 0.5,
+      align: 'center',
+    })
+
+    const clips = [
+      makeClip({ id: 'c1', timelineStart: 0, duration: 10, sourceStart: 5 }),
+      makeClip({ id: 'c2', timelineStart: 10, duration: 4, sourceStart: 0 }),
+    ]
+    const texts = [
+      makeText('t-before', 0, 2),
+      makeText('t-span', 1, 8),
+      makeText('t-inside', 4, 2),
+      makeText('t-after', 11, 2),
+    ]
+
+    const res = extractRangeLinked(clips, texts, 3, 7, () => 'c1-right')
+    expect(res.nextPlayhead).toBe(3)
+    expect(res.clips).toHaveLength(3)
+    expect(res.clips[0]).toMatchObject({
+      id: 'c1',
+      timelineStart: 0,
+      duration: 3,
+      sourceStart: 5,
+    })
+    expect(res.clips[1]).toMatchObject({
+      id: 'c1-right',
+      timelineStart: 3,
+      duration: 3,
+      sourceStart: 12,
+    })
+    expect(res.clips[2]).toMatchObject({
+      id: 'c2',
+      timelineStart: 6,
+      duration: 4,
+    })
+
+    expect(res.texts.map((t) => [t.id, t.timelineStart, t.duration])).toEqual([
+      ['t-before', 0, 2],
+      ['t-span', 1, 4],
+      ['t-after', 7, 2],
+    ])
+  })
+
+  it('computes slide, pop, slam, wipe, tracking, blur-in, and tilt transitions with stay/fade-out', () => {
+    const slideMid = computeTextTransitionState({
+      transition: 'slide',
+      transitionDuration: 2,
+      transitionEndBehavior: 'stay',
+      elapsed: 1,
+    })
+    expect(slideMid.scale).toBe(1)
+    expect(slideMid.eased).toBeGreaterThan(0.5)
+
+    const popMid = computeTextTransitionState({
+      transition: 'pop',
+      transitionDuration: 2,
+      transitionEndBehavior: 'stay',
+      elapsed: 1.1,
+    })
+    expect(popMid.scale).toBeGreaterThan(1)
+
+    const slamShake = computeTextTransitionState({
+      transition: 'slam',
+      transitionDuration: 2,
+      transitionEndBehavior: 'stay',
+      elapsed: 1.0,
+    })
+    expect(slamShake.scale).toBe(1)
+    expect(
+      Math.abs(slamShake.offsetXFactor) + Math.abs(slamShake.offsetYFactor),
+    ).toBeGreaterThan(0)
+
+    const wipeMid = computeTextTransitionState({
+      transition: 'wipe',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      elapsed: 1.3,
+    })
+    expect(wipeMid.wipeProgress).toBe(1)
+    expect(wipeMid.alpha).toBeGreaterThan(0)
+    expect(wipeMid.alpha).toBeLessThan(1)
+
+    const trackingStay = computeTextTransitionState({
+      transition: 'tracking',
+      transitionDuration: 2,
+      transitionEndBehavior: 'stay',
+      elapsed: 0.2,
+    })
+    const trackingFade = computeTextTransitionState({
+      transition: 'tracking',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      elapsed: 1.8,
+    })
+    expect(trackingStay.letterSpacingFactor).toBeGreaterThan(0.3)
+    expect(trackingFade.letterSpacingFactor).toBeGreaterThan(0.3)
+    expect(trackingFade.alpha).toBeLessThan(0.1)
+
+    const blurStart = computeTextTransitionState({
+      transition: 'blur-in',
+      transitionDuration: 2,
+      transitionEndBehavior: 'stay',
+      elapsed: 0,
+    })
+    const blurFadeEnd = computeTextTransitionState({
+      transition: 'blur-in',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      elapsed: 1.8,
+    })
+    expect(blurStart.blurFactor).toBeGreaterThan(0.2)
+    expect(blurFadeEnd.blurFactor).toBeGreaterThan(0.1)
+
+    const tiltStart = computeTextTransitionState({
+      transition: 'tilt',
+      transitionDuration: 2,
+      transitionEndBehavior: 'stay',
+      elapsed: 0,
+    })
+    const tiltEnd = computeTextTransitionState({
+      transition: 'tilt',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      elapsed: 2,
+    })
+    expect(tiltStart.rotationRad).toBeLessThan(0)
+    expect(tiltEnd.rotationRad).toBeCloseTo(0)
+    expect(tiltEnd.alpha).toBe(0)
+  })
+
+  it('steps through the logarithmic timeline zoom ladder cleanly', () => {
+    expect(stepTimelineZoom(10, 1)).toBe(12)
+    expect(stepTimelineZoom(10, -1)).toBe(8)
+    expect(stepTimelineZoom(1, -1)).toBe(1)
+    expect(stepTimelineZoom(240, 1)).toBe(240)
+    expect(stepTimelineZoom(11, 1)).toBe(12)
+    expect(stepTimelineZoom(11, -1)).toBe(10)
+
+    const idx = getNearestZoomIndex(50)
+    expect(TIMELINE_ZOOM_LEVELS[idx]).toBe(48)
+    expect(getNearestZoomIndex(0.2)).toBe(0)
+    expect(getNearestZoomIndex(500)).toBe(TIMELINE_ZOOM_LEVELS.length - 1)
   })
 })

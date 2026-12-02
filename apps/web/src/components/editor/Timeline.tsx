@@ -11,12 +11,22 @@ import {
   Trash2,
   Type,
   Unlock,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
 import { Button } from '#/components/ui/button'
 import { Slider } from '#/components/ui/slider'
-import { findActiveVideoClip, formatTimecode } from '#/editor/timelineOps'
+import {
+  MAX_TIMELINE_ZOOM,
+  MIN_TIMELINE_ZOOM,
+  TIMELINE_ZOOM_LEVELS,
+  clampTimelineZoom,
+  findActiveVideoClip,
+  formatTimecode,
+  getNearestZoomIndex,
+  stepTimelineZoom,
+} from '#/editor/timelineOps'
 import {
   DEFAULT_TRANSITION_DURATION,
   type MediaAsset,
@@ -45,6 +55,9 @@ interface TimelineProps {
   onTrimLeft: () => void
   onTrimRight: () => void
   onSplit: () => void
+  extractStart?: number | null
+  onToggleExtract?: () => void
+  onCancelExtract?: () => void
   onRemoveGaps: () => void
   onAddText: () => void
   onAddDynamicText?: () => void
@@ -97,6 +110,9 @@ export function Timeline({
   onTrimLeft,
   onTrimRight,
   onSplit,
+  extractStart = null,
+  onToggleExtract,
+  onCancelExtract,
   onRemoveGaps,
   onAddText,
   onAddDynamicText,
@@ -166,9 +182,30 @@ export function Timeline({
   const timelineLength = Math.max(totalDuration + 4, 15)
   const trackWidthPx = Math.max(800, timelineLength * pxPerSec)
 
-  const MIN_ZOOM = 1
-  const MAX_ZOOM = 240
-  const clampZoom = (v: number) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, v))
+  const [peakHoldDb, setPeakHoldDb] = useState<[number, number]>([-60, -60])
+  const peakHoldTimeRef = useRef<[number, number]>([0, 0])
+
+  useEffect(() => {
+    const now = performance.now()
+    setPeakHoldDb((prev) => {
+      let next0 = prev[0]
+      let next1 = prev[1]
+      if (audioDb[0] >= prev[0]) {
+        next0 = audioDb[0]
+        peakHoldTimeRef.current[0] = now
+      } else if (now - peakHoldTimeRef.current[0] > 1200) {
+        next0 = Math.max(audioDb[0], prev[0] - 1.5)
+      }
+      if (audioDb[1] >= prev[1]) {
+        next1 = audioDb[1]
+        peakHoldTimeRef.current[1] = now
+      } else if (now - peakHoldTimeRef.current[1] > 1200) {
+        next1 = Math.max(audioDb[1], prev[1] - 1.5)
+      }
+      if (next0 === prev[0] && next1 === prev[1]) return prev
+      return [next0, next1]
+    })
+  }, [audioDb])
 
   useEffect(() => {
     const el = tracksRef.current
@@ -204,7 +241,8 @@ export function Timeline({
     const el = tracksRef.current
     if (!el || totalDuration <= 0) return
     const available = Math.max(300, el.clientWidth - 40)
-    const target = Math.round(clampZoom(available / Math.max(totalDuration, 1)))
+    const raw = clampTimelineZoom(available / Math.max(totalDuration, 1))
+    const target = raw < 10 ? Math.round(raw * 10) / 10 : Math.round(raw)
     onPxPerSecChange(target)
   }
 
@@ -502,7 +540,11 @@ export function Timeline({
           ? 2
           : pxPerSec >= 10
             ? 5
-            : 10
+            : pxPerSec >= 4
+              ? 10
+              : pxPerSec >= 2
+                ? 30
+                : 60
   const rulerTicks: number[] = []
   for (let t = 0; t <= timelineLength; t += rulerStep) {
     rulerTicks.push(Number(t.toFixed(1)))
@@ -511,7 +553,7 @@ export function Timeline({
   const hasVideoSelection = selection?.kind === 'video'
 
   return (
-    <div className="flex flex-col border-t border-zinc-800 bg-zinc-950 select-none">
+    <div className="flex flex-col w-full min-w-0 overflow-hidden border-t border-zinc-800 bg-zinc-950 select-none">
       {/* Timeline Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-zinc-800/80 bg-zinc-900/70">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -551,6 +593,38 @@ export function Timeline({
             <Scissors className="w-3.5 h-3.5 mr-1 text-amber-400" />
             분리하기
           </Button>
+          {onToggleExtract && (
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                size="sm"
+                variant={extractStart !== null ? 'default' : 'outline'}
+                disabled={videoClips.length === 0}
+                onClick={onToggleExtract}
+                className={`h-7 px-2.5 text-xs ${
+                  extractStart !== null
+                    ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                    : 'border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-100'
+                }`}
+                title="플레이헤드로 시작/종료 지점을 지정해 가운데 구간을 들어내고 이어붙입니다 (단축키: E)"
+              >
+                <Scissors className="w-3.5 h-3.5 mr-1 text-rose-300" />
+                {extractStart !== null ? '들어내기 종료 (E)' : '들어내기'}
+              </Button>
+              {extractStart !== null && onCancelExtract && (
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  onClick={onCancelExtract}
+                  className="h-7 w-7 text-zinc-400 hover:text-white hover:bg-zinc-800"
+                  title="구간 들어내기 취소 (Esc)"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </Button>
+              )}
+            </div>
+          )}
           <Button
             type="button"
             size="sm"
@@ -628,31 +702,44 @@ export function Timeline({
             type="button"
             size="icon-xs"
             variant="ghost"
-            disabled={pxPerSec <= MIN_ZOOM}
-            onClick={() => onPxPerSecChange(clampZoom(pxPerSec - 10))}
+            disabled={pxPerSec <= MIN_TIMELINE_ZOOM}
+            onClick={() => onPxPerSecChange(stepTimelineZoom(pxPerSec, -1))}
             className="h-6 w-6 text-zinc-400 hover:text-zinc-100"
-            title="타임라인 축소 (단축키: - 또는 Ctrl + 마우스 휠)"
+            title="타임라인 축소 (단축키: -)"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </Button>
-          <Slider
-            min={MIN_ZOOM}
-            max={MAX_ZOOM}
-            step={5}
-            value={[pxPerSec]}
-            onValueChange={(val) =>
-              onPxPerSecChange(clampZoom(Array.isArray(val) ? val[0] : val))
-            }
-            className="w-24"
-          />
+          <div
+            className="flex items-center px-1"
+            title="타임라인 확대/축소 슬라이더"
+          >
+            <Slider
+              min={0}
+              max={TIMELINE_ZOOM_LEVELS.length - 1}
+              step={1}
+              value={[getNearestZoomIndex(pxPerSec)]}
+              onValueChange={(val) => {
+                const rawIdx = Array.isArray(val) ? val[0] : val
+                const idx = Math.max(
+                  0,
+                  Math.min(
+                    TIMELINE_ZOOM_LEVELS.length - 1,
+                    Math.round(rawIdx),
+                  ),
+                )
+                onPxPerSecChange(TIMELINE_ZOOM_LEVELS[idx])
+              }}
+              className="w-28 **:data-[slot=slider-track]:h-1.5 **:data-[slot=slider-track]:bg-zinc-700 **:data-[slot=slider-range]:bg-sky-500 **:data-[slot=slider-thumb]:border-sky-400"
+            />
+          </div>
           <Button
             type="button"
             size="icon-xs"
             variant="ghost"
-            disabled={pxPerSec >= MAX_ZOOM}
-            onClick={() => onPxPerSecChange(clampZoom(pxPerSec + 10))}
+            disabled={pxPerSec >= MAX_TIMELINE_ZOOM}
+            onClick={() => onPxPerSecChange(stepTimelineZoom(pxPerSec, 1))}
             className="h-6 w-6 text-zinc-400 hover:text-zinc-100"
-            title="타임라인 확대 (단축키: = 또는 Ctrl + 마우스 휠)"
+            title="타임라인 확대 (단축키: =)"
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </Button>
@@ -667,14 +754,17 @@ export function Timeline({
           >
             전체 맞춤
           </Button>
-          <span className="text-[11px] font-mono text-zinc-400 w-12 text-right">
-            {pxPerSec}px/s
+          <span className="text-[11px] font-mono text-zinc-400 w-14 text-right">
+            {pxPerSec < 10 && !Number.isInteger(pxPerSec)
+              ? pxPerSec.toFixed(1)
+              : Math.round(pxPerSec)}
+            px/s
           </span>
         </div>
       </div>
 
       {/* Scrollable Tracks */}
-      <div className="flex">
+      <div className="flex w-full min-w-0 overflow-hidden">
         {/* Track Labels */}
         <div className="w-36 shrink-0 border-r border-zinc-800 bg-zinc-900/40 flex flex-col">
           <div className="h-7 border-b border-zinc-800 px-2 flex items-center text-[10px] font-mono text-zinc-500">
@@ -827,7 +917,7 @@ export function Timeline({
         {/* Timeline Canvas Area */}
         <div
           ref={tracksRef}
-          className="relative flex-1 overflow-x-auto bg-zinc-950"
+          className="relative flex-1 min-w-0 overflow-x-auto bg-zinc-950"
         >
           <div
             className="relative"
@@ -1184,6 +1274,22 @@ export function Timeline({
               })}
             </div>
 
+            {extractStart !== null && (
+              <>
+                <div
+                  className="pointer-events-none absolute top-0 bottom-0 z-25 bg-rose-500/20 border-x border-rose-400"
+                  style={{
+                    left: `${Math.min(extractStart, playhead) * pxPerSec}px`,
+                    width: `${Math.max(1, Math.abs(playhead - extractStart) * pxPerSec)}px`,
+                  }}
+                />
+                <div
+                  className="pointer-events-none absolute top-0 bottom-0 z-30 w-0.5 bg-rose-400 shadow-[0_0_6px_rgba(251,113,133,0.9)]"
+                  style={{ left: `${extractStart * pxPerSec}px` }}
+                />
+              </>
+            )}
+
             {snapLineTime !== null && (
               <div
                 className="pointer-events-none absolute top-0 bottom-0 z-30 w-px bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]"
@@ -1266,36 +1372,66 @@ export function Timeline({
           </div>
         </div>
 
-        {/* Premiere-style Narrow Stereo dB Meter */}
+        {/* Premiere-style Pinned Stereo dB Meter */}
         <div
-          className="w-9 shrink-0 border-l border-zinc-800 bg-zinc-950 px-1 py-1.5 flex flex-col items-center justify-between select-none"
-          title="오디오 출력 레벨 (dBFS)"
+          className="w-14 shrink-0 border-l border-zinc-800 bg-zinc-950 px-1.5 py-1.5 flex flex-col items-center justify-between select-none"
+          title="실시간 스테레오 오디오 출력 레벨 (Peak dBFS)"
         >
           <span className="text-[9px] font-mono text-zinc-500 leading-none">
-            dB
+            dBFS
           </span>
-          <div className="flex-1 w-full flex items-stretch justify-center gap-1 my-1">
+          <div className="flex-1 w-full flex items-stretch justify-center gap-1 my-1 min-h-0">
+            <div className="relative w-5 h-full text-[8px] font-mono text-zinc-500 leading-none">
+              {[0, -6, -12, -24, -48].map((tick) => {
+                const bottomPct = ((tick + 60) / 60) * 100
+                return (
+                  <span
+                    key={tick}
+                    className="absolute right-0.5 -translate-y-1/2 whitespace-nowrap"
+                    style={{
+                      bottom: `${Math.min(96, Math.max(4, bottomPct))}%`,
+                    }}
+                  >
+                    {tick}
+                  </span>
+                )
+              })}
+            </div>
             {([0, 1] as const).map((ch) => {
               const db = Math.max(-60, Math.min(0, audioDb[ch]))
               const pct = ((db + 60) / 60) * 100
+              const peakDb = Math.max(-60, Math.min(0, peakHoldDb[ch]))
+              const peakPct = ((peakDb + 60) / 60) * 100
               return (
                 <div
                   key={ch}
                   className="relative w-2 h-full rounded-[2px] bg-zinc-900 border border-zinc-800 overflow-hidden"
                 >
                   <div
-                    className="absolute bottom-0 left-0 right-0 transition-[height] duration-75"
+                    className="absolute bottom-0 left-0 right-0"
                     style={{
                       height: `${pct}%`,
                       background:
                         'linear-gradient(to top, #22c55e 0%, #22c55e 68%, #eab308 82%, #ef4444 96%)',
                     }}
                   />
+                  {peakDb > -59.5 && (
+                    <div
+                      className={`absolute left-0 right-0 h-[1.5px] ${
+                        peakDb >= -3
+                          ? 'bg-rose-400'
+                          : peakDb >= -12
+                            ? 'bg-amber-300'
+                            : 'bg-emerald-300'
+                      }`}
+                      style={{ bottom: `calc(${Math.min(99, peakPct)}% - 1px)` }}
+                    />
+                  )}
                 </div>
               )
             })}
           </div>
-          <span className="text-[9px] font-mono text-zinc-400 leading-none">
+          <span className="text-[9px] font-mono text-zinc-300 leading-none">
             {Math.max(audioDb[0], audioDb[1]) <= -59
               ? '-∞'
               : `${Math.round(Math.max(audioDb[0], audioDb[1]))}`}

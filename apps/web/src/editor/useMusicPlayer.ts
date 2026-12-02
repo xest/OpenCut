@@ -8,8 +8,16 @@ export function useMusicPlayer(params: {
   totalDuration: number
   musicClip: MusicClip | null
   assets: Record<string, MediaAsset>
+  playbackRate?: number
 }) {
-  const { isPlaying, playhead, totalDuration, musicClip, assets } = params
+  const {
+    isPlaying,
+    playhead,
+    totalDuration,
+    musicClip,
+    assets,
+    playbackRate = 1,
+  } = params
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const loadedUrlRef = useRef<string | null>(null)
 
@@ -18,25 +26,27 @@ export function useMusicPlayer(params: {
       ? (assets[musicClip.assetId]?.url ?? null)
       : null
 
-  // Manage audio element lifecycle
+  // Manage persistent audio element lifecycle (reused so Web Audio meter connections survive track swaps)
   useEffect(() => {
     if (!musicUrl) {
       if (audioRef.current) {
         audioRef.current.pause()
-        audioRef.current.src = ''
-        audioRef.current = null
+        audioRef.current.removeAttribute('src')
+        audioRef.current.load()
       }
       loadedUrlRef.current = null
       return
     }
 
     if (loadedUrlRef.current !== musicUrl) {
-      if (audioRef.current) {
+      if (!audioRef.current) {
+        audioRef.current = new Audio()
+        audioRef.current.preload = 'auto'
+      } else {
         audioRef.current.pause()
       }
-      const audio = new Audio(musicUrl)
-      audio.preload = 'auto'
-      audioRef.current = audio
+      audioRef.current.src = musicUrl
+      audioRef.current.load()
       loadedUrlRef.current = musicUrl
     }
   }, [musicUrl])
@@ -47,6 +57,7 @@ export function useMusicPlayer(params: {
     if (!audio || !musicClip || !musicClip.enabled) return
 
     audio.loop = musicClip.loop
+    audio.playbackRate = playbackRate > 0 ? playbackRate : 1
     const gain = computeMusicGainAtTime(musicClip, playhead, totalDuration)
     audio.volume = Math.max(0, Math.min(1, gain))
 
@@ -71,15 +82,18 @@ export function useMusicPlayer(params: {
         audio.pause()
       }
     }
-  }, [isPlaying, playhead, totalDuration, musicClip])
+  }, [isPlaying, playhead, totalDuration, musicClip, playbackRate])
 
   useEffect(() => {
     return () => {
       if (audioRef.current) {
         audioRef.current.pause()
-        audioRef.current.src = ''
+        audioRef.current.removeAttribute('src')
+        audioRef.current.load()
         audioRef.current = null
       }
     }
   }, [])
+
+  return audioRef
 }

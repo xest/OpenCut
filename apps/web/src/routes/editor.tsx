@@ -58,6 +58,7 @@ import { exportFhdMp4 } from '#/editor/exporter'
 import {
   clearAutosaveProject,
   computeRelativePath,
+  loadLastWorkspaceStartIn,
   parseProjectJson,
   resolveAssetsFromDirectory,
   resolveSavedAssetFiles,
@@ -65,6 +66,7 @@ import {
   saveAssetHandlesForFile,
   saveBlobWithPicker,
   saveFileInDirectory,
+  saveLastProjectFileHandle,
   saveProjectWithHandle,
   saveWorkspaceDirHandle,
   serializeProject,
@@ -72,6 +74,8 @@ import {
 } from '#/editor/projectStorage'
 import { drawTextClip, drawVideoMasks } from '#/editor/render'
 import {
+  clampTimelineZoom,
+  extractRangeLinked,
   findActiveTextClips,
   findActiveVideoClip,
   findFreeTextLayer,
@@ -81,6 +85,7 @@ import {
   removeGapsLinked,
   splitClipAtTime,
   splitTextClipAtTime,
+  stepTimelineZoom,
   trimClipLeftLinked,
   trimClipRightLinked,
 } from '#/editor/timelineOps'
@@ -201,8 +206,28 @@ function Editor() {
   >(null)
   const cleanPlatesRef = useRef<Map<string, HTMLCanvasElement>>(new Map())
   const projectFileHandleRef = useRef<FileSystemFileHandle | null>(null)
+  const lastStartInRef = useRef<FileSystemHandle | null>(null)
+
+  useEffect(() => {
+    void loadLastWorkspaceStartIn().then((h) => {
+      if (h && !lastStartInRef.current) {
+        lastStartInRef.current = h
+      }
+    })
+  }, [])
+
+  const getPickerStartIn = useCallback(
+    (): FileSystemHandle | null =>
+      workspaceDirHandle ??
+      projectFileHandleRef.current ??
+      lastStartInRef.current,
+    [workspaceDirHandle],
+  )
   const [playhead, setPlayhead] = useState(0)
   const [isPlaying, setIsPlaying] = useState(false)
+  const [playbackRate, setPlaybackRate] = useState<1 | 2>(1)
+  const playbackRateRef = useRef<1 | 2>(1)
+  playbackRateRef.current = playbackRate
   const [pxPerSec, setPxPerSec] = useState(50)
   const [prefsReady, setPrefsReady] = useState(false)
 
@@ -245,6 +270,7 @@ function Editor() {
     setMusicClip(prev.musicClip)
     setPlayhead(prev.playhead)
     setSelection(prev.selection)
+    setExtractStart(null)
     setHistoryTick((t) => t + 1)
   }, [snapshotNow])
 
@@ -259,9 +285,11 @@ function Editor() {
     setMusicClip(next.musicClip)
     setPlayhead(next.playhead)
     setSelection(next.selection)
+    setExtractStart(null)
     setHistoryTick((t) => t + 1)
   }, [snapshotNow])
 
+  const [extractStart, setExtractStart] = useState<number | null>(null)
   const [thumbnailOpen, setThumbnailOpen] = useState(false)
   const [exportState, setExportState] = useState<{
     open: boolean
@@ -358,7 +386,7 @@ function Editor() {
         }
         if (
           typeof parsed.pxPerSec === 'number' &&
-          parsed.pxPerSec >= 5 &&
+          parsed.pxPerSec >= 1 &&
           parsed.pxPerSec <= 240
         ) {
           setPxPerSec(parsed.pxPerSec)
@@ -454,94 +482,132 @@ function Editor() {
   }, [textClips, playhead, hiddenCaptionLayers])
 
   // Music playback with global fade-in/out (respects track mute toggle without mutating clip properties)
-  useMusicPlayer({
+  const musicAudioRef = useMusicPlayer({
     isPlaying,
     playhead,
     totalDuration: Math.max(videoDuration, totalDuration),
     musicClip: musicTrackMuted ? null : musicClip,
     assets,
+    playbackRate,
   })
 
-  // Live Stereo dB Meter sampling during playback
+  // Unified Master Stereo Peak dBFS Meter (meters video + AI speech + background music)
   const meterRef = useRef<{
     ctx: AudioContext
+    masterGain: GainNode
     analyserL: AnalyserNode
     analyserR: AnalyserNode
-    videoEl: HTMLVideoElement
+    connectedEls: WeakSet<HTMLMediaElement>
+    bufL: Float32Array<ArrayBuffer>
+    bufR: Float32Array<ArrayBuffer>
   } | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (meterRef.current) {
+        void meterRef.current.ctx.close().catch(() => {})
+        meterRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (!isPlaying) {
       setAudioDb([-60, -60])
       return
     }
-    const v = videoElRef.current
-    if (!v) return
+
+    const ensureMeterGraph = () => {
+      if (meterRef.current) return meterRef.current
+      if (typeof AudioContext === 'undefined') return null
+      const ctx = new AudioContext()
+      const masterGain = ctx.createGain()
+      const splitter = ctx.createChannelSplitter(2)
+      const analyserL = ctx.createAnalyser()
+      const analyserR = ctx.createAnalyser()
+      analyserL.fftSize = 1024
+      analyserR.fftSize = 1024
+
+      masterGain.connect(ctx.destination)
+      masterGain.connect(splitter)
+      splitter.connect(analyserL, 0)
+      splitter.connect(analyserR, 1)
+
+      const meter = {
+        ctx,
+        masterGain,
+        analyserL,
+        analyserR,
+        connectedEls: new WeakSet<HTMLMediaElement>(),
+        bufL: new Float32Array(analyserL.fftSize) as Float32Array<ArrayBuffer>,
+        bufR: new Float32Array(analyserR.fftSize) as Float32Array<ArrayBuffer>,
+      }
+      meterRef.current = meter
+      return meter
+    }
+
+    const connectMediaEl = (el: HTMLMediaElement | null) => {
+      const m = meterRef.current
+      if (!m || !el || m.connectedEls.has(el)) return
+      try {
+        const src = m.ctx.createMediaElementSource(el)
+        src.connect(m.masterGain)
+        m.connectedEls.add(el)
+      } catch {
+        // Ignore if element is already bound to another context
+      }
+    }
 
     let rafId = 0
-    const setupAndSample = () => {
-      try {
-        if (!meterRef.current || meterRef.current.videoEl !== v) {
-          const cap = (
-            v as HTMLVideoElement & { captureStream?: () => MediaStream }
-          ).captureStream?.()
-          if (cap && cap.getAudioTracks().length > 0) {
-            const ctx = new AudioContext()
-            const src = ctx.createMediaStreamSource(cap)
-            const splitter = ctx.createChannelSplitter(2)
-            const analyserL = ctx.createAnalyser()
-            const analyserR = ctx.createAnalyser()
-            analyserL.fftSize = 256
-            analyserR.fftSize = 256
-            src.connect(splitter)
-            splitter.connect(analyserL, 0)
-            splitter.connect(analyserR, cap.getAudioTracks().length > 0 ? 1 : 0)
-            meterRef.current = { ctx, analyserL, analyserR, videoEl: v }
-          }
-        }
-      } catch {
-        // Fallback to approximate meter if captureStream isn't supported
-      }
+    let smoothedL = -60
+    let smoothedR = -60
+    let lastTime = performance.now()
 
-      const bufL = new Float32Array(256)
-      const bufR = new Float32Array(256)
-      const poll = () => {
-        const m = meterRef.current
-        if (m && m.analyserL && m.analyserR) {
-          if (m.ctx.state === 'suspended') {
-            void m.ctx.resume().catch(() => {})
-          }
-          m.analyserL.getFloatTimeDomainData(bufL)
-          m.analyserR.getFloatTimeDomainData(bufR)
-          let sumL = 0
-          let sumR = 0
-          for (let i = 0; i < bufL.length; i++) {
-            sumL += bufL[i] * bufL[i]
-            sumR += bufR[i] * bufR[i]
-          }
-          const rmsL = Math.sqrt(sumL / bufL.length)
-          const rmsR = Math.sqrt(sumR / bufR.length)
-          const dbL = rmsL > 1e-4 ? Math.max(-60, 20 * Math.log10(rmsL)) : -60
-          const dbR = rmsR > 1e-4 ? Math.max(-60, 20 * Math.log10(rmsR)) : -60
-          setAudioDb([dbL, dbR])
-        } else if (
-          activeVideoClip &&
-          !activeVideoClip.muted &&
-          activeVideoClip.volume > 0
-        ) {
-          const baseDb = 20 * Math.log10(Math.max(0.01, activeVideoClip.volume)) - 14
-          setAudioDb([baseDb, baseDb])
-        } else {
-          setAudioDb([-60, -60])
+    const poll = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000))
+      lastTime = now
+
+      const m = ensureMeterGraph()
+      if (m) {
+        if (m.ctx.state === 'suspended') {
+          void m.ctx.resume().catch(() => {})
         }
-        rafId = requestAnimationFrame(poll)
+        connectMediaEl(videoElRef.current)
+        connectMediaEl(aiAudioElRef.current)
+        connectMediaEl(musicAudioRef.current)
+
+        m.analyserL.getFloatTimeDomainData(m.bufL)
+        m.analyserR.getFloatTimeDomainData(m.bufR)
+
+        let peakL = 0
+        for (let i = 0; i < m.bufL.length; i++) {
+          const v = Math.abs(m.bufL[i])
+          if (v > peakL) peakL = v
+        }
+        let peakR = 0
+        for (let i = 0; i < m.bufR.length; i++) {
+          const v = Math.abs(m.bufR[i])
+          if (v > peakR) peakR = v
+        }
+
+        const rawL =
+          peakL > 1e-5 ? Math.max(-60, Math.min(0, 20 * Math.log10(peakL))) : -60
+        const rawR =
+          peakR > 1e-5 ? Math.max(-60, Math.min(0, 20 * Math.log10(peakR))) : -60
+
+        const decay = 30 * dt
+        smoothedL = rawL >= smoothedL ? rawL : Math.max(rawL, smoothedL - decay)
+        smoothedR = rawR >= smoothedR ? rawR : Math.max(rawR, smoothedR - decay)
+        setAudioDb([smoothedL, smoothedR])
+      } else {
+        setAudioDb([-60, -60])
       }
       rafId = requestAnimationFrame(poll)
     }
 
-    setupAndSample()
+    rafId = requestAnimationFrame(poll)
     return () => cancelAnimationFrame(rafId)
-  }, [isPlaying, activeVideoClip])
+  }, [isPlaying, musicAudioRef])
 
   const activeAssetUrl = activeVideoClip
     ? assets[activeVideoClip.assetId]?.url ?? ''
@@ -566,6 +632,7 @@ function Editor() {
       )
       v.muted = activeVideoClip.muted || usingAiAudio
       v.volume = Math.max(0, Math.min(1, activeVideoClip.volume))
+      v.playbackRate = playbackRate
       const targetSourceTime =
         activeVideoClip.sourceStart +
         Math.max(0, playhead - activeVideoClip.timelineStart)
@@ -573,7 +640,7 @@ function Editor() {
         v.currentTime = targetSourceTime
       }
     }
-  }, [activeAssetUrl, activeVideoClip, playhead, isPlaying])
+  }, [activeAssetUrl, activeVideoClip, playhead, isPlaying, playbackRate])
 
   // Sync AI-separated speech audio element during live preview
   useEffect(() => {
@@ -600,6 +667,7 @@ function Editor() {
       audio.load()
     }
     audio.volume = Math.max(0, Math.min(1, activeVideoClip.volume))
+    audio.playbackRate = playbackRate
 
     const targetTime =
       activeVideoClip.sourceStart +
@@ -618,11 +686,11 @@ function Editor() {
         audio.currentTime = targetTime
       }
     }
-  }, [activeVideoClip, playhead, isPlaying])
+  }, [activeVideoClip, playhead, isPlaying, playbackRate])
 
   // Set window title and open onboarding dialog on initial mount (autosave disabled)
   useEffect(() => {
-    document.title = 'Kremble Cut | Phase8'
+    document.title = 'KrembleCut'
     setWelcomeOpen(true)
   }, [])
 
@@ -689,6 +757,7 @@ function Editor() {
           : null,
       )
       setPlayhead(project.playhead ?? 0)
+      setPlaybackRate(1)
       setSelection(null)
       pendingRelinkMapRef.current.clear()
       setPendingRelinkCount(0)
@@ -708,7 +777,9 @@ function Editor() {
 
     const win = window as Window & {
       showDirectoryPicker?: (opts?: {
+        id?: string
         mode?: 'read' | 'readwrite'
+        startIn?: FileSystemHandle | string
       }) => Promise<FileSystemDirectoryHandle>
     }
 
@@ -723,7 +794,22 @@ function Editor() {
 
     if (typeof win.showDirectoryPicker === 'function') {
       try {
-        const dirHandle = await win.showDirectoryPicker({ mode: 'readwrite' })
+        const startIn = getPickerStartIn()
+        let dirHandle: FileSystemDirectoryHandle
+        try {
+          dirHandle = await win.showDirectoryPicker({
+            mode: 'readwrite',
+            ...(startIn ? { startIn } : { id: 'kremble-workspace' }),
+          })
+        } catch (innerErr) {
+          if ((innerErr as Error).name === 'AbortError' || !startIn) {
+            throw innerErr
+          }
+          dirHandle = await win.showDirectoryPicker({
+            id: 'kremble-workspace',
+            mode: 'readwrite',
+          })
+        }
         const fileHandle = await dirHandle.getFileHandle(fileName, {
           create: true,
         })
@@ -735,8 +821,10 @@ function Editor() {
         )
         await writable.close()
         setWorkspaceDirHandle(dirHandle)
+        lastStartInRef.current = dirHandle
         void saveWorkspaceDirHandle(fileHandle.name, dirHandle)
         projectFileHandleRef.current = fileHandle
+        void saveLastProjectFileHandle(fileHandle)
         setProjectFileName(fileHandle.name)
       } catch (err) {
         if ((err as Error).name === 'AbortError') return
@@ -745,7 +833,11 @@ function Editor() {
       const res = await saveProjectWithHandle(emptyProject, null, true)
       if (res.cancelled) return
       projectFileHandleRef.current = res.handle
-      if (res.handle) setProjectFileName(res.handle.name)
+      if (res.handle) {
+        lastStartInRef.current = res.handle
+        void saveLastProjectFileHandle(res.handle)
+        setProjectFileName(res.handle.name)
+      }
     }
 
     setAssets({})
@@ -755,12 +847,13 @@ function Editor() {
     setSelection(null)
     setMultiSelection({ videoIds: [], textIds: [] })
     setPlayhead(0)
+    setPlaybackRate(1)
     setPendingProject(null)
     setPendingIsAutosave(false)
     setRelinkNotice(null)
     void clearAutosaveProject()
     setWelcomeOpen(false)
-  }, [newProjectName, aspectRatio])
+  }, [newProjectName, aspectRatio, getPickerStartIn])
 
   const handleSaveProject = useCallback(
     async (forceSaveAs = false) => {
@@ -776,11 +869,13 @@ function Editor() {
         project,
         projectFileHandleRef.current,
         forceSaveAs,
-        workspaceDirHandle,
+        workspaceDirHandle ?? lastStartInRef.current,
         projectFileName,
       )
       if (res.handle) {
         projectFileHandleRef.current = res.handle
+        lastStartInRef.current = workspaceDirHandle ?? res.handle
+        void saveLastProjectFileHandle(res.handle)
         setProjectFileName(res.handle.name)
         if (workspaceDirHandle) {
           void saveWorkspaceDirHandle(res.handle.name, workspaceDirHandle)
@@ -803,30 +898,45 @@ function Editor() {
     const win = window as Window & {
       showOpenFilePicker?: (opts?: unknown) => Promise<FileSystemFileHandle[]>
       showDirectoryPicker?: (opts?: {
+        id?: string
         mode?: 'read' | 'readwrite'
         startIn?: FileSystemHandle | string
       }) => Promise<FileSystemDirectoryHandle>
     }
     if (typeof win.showOpenFilePicker === 'function') {
       try {
-        const startIn =
-          workspaceDirHandle ?? projectFileHandleRef.current ?? 'documents'
-        const handles = await win.showOpenFilePicker({
-          multiple: false,
-          startIn,
-          types: [
-            {
-              description: 'Kremble Cut 프로젝트 파일',
-              accept: { 'application/json': ['.json'] },
-            },
-          ],
-        })
+        const startIn = getPickerStartIn()
+        const pickerTypes = [
+          {
+            description: 'KrembleCut 프로젝트 파일',
+            accept: { 'application/json': ['.json'] },
+          },
+        ]
+        let handles: FileSystemFileHandle[]
+        try {
+          handles = await win.showOpenFilePicker({
+            multiple: false,
+            ...(startIn ? { startIn } : { id: 'kremble-workspace' }),
+            types: pickerTypes,
+          })
+        } catch (innerErr) {
+          if ((innerErr as Error).name === 'AbortError' || !startIn) {
+            throw innerErr
+          }
+          handles = await win.showOpenFilePicker({
+            multiple: false,
+            id: 'kremble-workspace',
+            types: pickerTypes,
+          })
+        }
         const handle = handles[0]
         if (!handle) return
         const file = await handle.getFile()
         const raw = await file.text()
         const parsed = parseProjectJson(raw)
         projectFileHandleRef.current = handle
+        lastStartInRef.current = handle
+        void saveLastProjectFileHandle(handle)
         setProjectFileName(file.name)
         setPendingIsAutosave(false)
 
@@ -851,6 +961,7 @@ function Editor() {
         }
         if (nextDir) {
           setWorkspaceDirHandle(nextDir)
+          lastStartInRef.current = nextDir
         }
 
         const resolved = await resolveSavedAssetFiles(
@@ -865,7 +976,7 @@ function Editor() {
       }
     }
     projectInputRef.current?.click()
-  }, [workspaceDirHandle, applyRestoredProject])
+  }, [workspaceDirHandle, applyRestoredProject, getPickerStartIn])
 
   const handleImportProjectFile = useCallback(
     async (files: FileList | null) => {
@@ -879,6 +990,7 @@ function Editor() {
         const nextDir = await resolveWorkspaceDirHandle(file.name)
         if (nextDir) {
           setWorkspaceDirHandle(nextDir)
+          lastStartInRef.current = nextDir
         }
         const resolved = await resolveSavedAssetFiles(
           parsed.assets,
@@ -935,18 +1047,33 @@ function Editor() {
     }
     if (typeof win.showOpenFilePicker === 'function') {
       try {
-        const handles = await win.showOpenFilePicker({
-          multiple: true,
-          types: [
-            {
-              description: '비디오 및 오디오 파일',
-              accept: {
-                'video/*': ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'],
-                'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
-              },
+        const startIn = getPickerStartIn()
+        const pickerTypes = [
+          {
+            description: '비디오 및 오디오 파일',
+            accept: {
+              'video/*': ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'],
+              'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
             },
-          ],
-        })
+          },
+        ]
+        let handles: FileSystemFileHandle[]
+        try {
+          handles = await win.showOpenFilePicker({
+            multiple: true,
+            ...(startIn ? { startIn } : { id: 'kremble-workspace' }),
+            types: pickerTypes,
+          })
+        } catch (innerErr) {
+          if ((innerErr as Error).name === 'AbortError' || !startIn) {
+            throw innerErr
+          }
+          handles = await win.showOpenFilePicker({
+            multiple: true,
+            id: 'kremble-workspace',
+            types: pickerTypes,
+          })
+        }
         const files = await Promise.all(handles.map((h) => h.getFile()))
         handleRelinkFiles(files, handles)
         return
@@ -955,13 +1082,15 @@ function Editor() {
       }
     }
     relinkInputRef.current?.click()
-  }, [handleRelinkFiles])
+  }, [handleRelinkFiles, getPickerStartIn])
 
   const pickRelinkDirectory = useCallback(async () => {
     if (!pendingProject) return
     const win = window as Window & {
       showDirectoryPicker?: (opts?: {
+        id?: string
         mode?: 'read' | 'readwrite'
+        startIn?: FileSystemHandle | string
       }) => Promise<FileSystemDirectoryHandle>
     }
     if (typeof win.showDirectoryPicker !== 'function') {
@@ -969,7 +1098,23 @@ function Editor() {
       return
     }
     try {
-      const dirHandle = await win.showDirectoryPicker({ mode: 'read' })
+      const startIn = getPickerStartIn()
+      let dirHandle: FileSystemDirectoryHandle
+      try {
+        dirHandle = await win.showDirectoryPicker({
+          mode: 'read',
+          ...(startIn ? { startIn } : { id: 'kremble-workspace' }),
+        })
+      } catch (innerErr) {
+        if ((innerErr as Error).name === 'AbortError' || !startIn) {
+          throw innerErr
+        }
+        dirHandle = await win.showDirectoryPicker({
+          id: 'kremble-workspace',
+          mode: 'read',
+        })
+      }
+      lastStartInRef.current = dirHandle
       const matched = await resolveAssetsFromDirectory(
         dirHandle,
         pendingProject.assets,
@@ -981,7 +1126,7 @@ function Editor() {
     } catch (err) {
       if ((err as Error).name === 'AbortError') return
     }
-  }, [pendingProject, applyRestoredProject])
+  }, [pendingProject, applyRestoredProject, getPickerStartIn])
 
   const handleRunAiMusicRemoval = useCallback(
     async (clip: VideoClip) => {
@@ -1184,13 +1329,19 @@ function Editor() {
       const v = videoElRef.current
       const clip = activeVideoClipRef.current
       const total = totalDurationRef.current
+      const rate = playbackRateRef.current
 
-      if (v && clip && activeAssetUrl && v.paused && v.readyState >= 2) {
-        void v.play().catch(() => {})
+      if (v) {
+        if (v.playbackRate !== rate) {
+          v.playbackRate = rate
+        }
+        if (clip && activeAssetUrl && v.paused && v.readyState >= 2) {
+          void v.play().catch(() => {})
+        }
       }
 
       setPlayhead((prev) => {
-        const next = prev + dt
+        const next = prev + dt * rate
         if (total > 0 && next >= total) {
           v?.pause()
           setIsPlaying(false)
@@ -1235,7 +1386,7 @@ function Editor() {
           scale: 1,
           offsetX: 0,
           offsetY: 0,
-          volume: 1,
+          volume: 0.5,
           muted: false,
         }
         return [...prev, newClip]
@@ -1365,17 +1516,32 @@ function Editor() {
     }
     if (typeof win.showOpenFilePicker === 'function') {
       try {
-        const handles = await win.showOpenFilePicker({
-          multiple: true,
-          types: [
-            {
-              description: '비디오 파일',
-              accept: {
-                'video/*': ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'],
-              },
+        const startIn = getPickerStartIn()
+        const pickerTypes = [
+          {
+            description: '비디오 파일',
+            accept: {
+              'video/*': ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'],
             },
-          ],
-        })
+          },
+        ]
+        let handles: FileSystemFileHandle[]
+        try {
+          handles = await win.showOpenFilePicker({
+            multiple: true,
+            ...(startIn ? { startIn } : { id: 'kremble-workspace' }),
+            types: pickerTypes,
+          })
+        } catch (innerErr) {
+          if ((innerErr as Error).name === 'AbortError' || !startIn) {
+            throw innerErr
+          }
+          handles = await win.showOpenFilePicker({
+            multiple: true,
+            id: 'kremble-workspace',
+            types: pickerTypes,
+          })
+        }
         const files = await Promise.all(handles.map((h) => h.getFile()))
         await handleImportVideos(files, handles)
         return
@@ -1420,7 +1586,7 @@ function Editor() {
         assetId: asset.id,
         name: file.name,
         sourceDuration: meta.duration,
-        volume: 0.8,
+        volume: 0.5,
         fadeInSec: 1,
         fadeOutSec: 1,
         loop: true,
@@ -1438,17 +1604,32 @@ function Editor() {
     }
     if (typeof win.showOpenFilePicker === 'function') {
       try {
-        const handles = await win.showOpenFilePicker({
-          multiple: false,
-          types: [
-            {
-              description: '오디오 파일',
-              accept: {
-                'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
-              },
+        const startIn = getPickerStartIn()
+        const pickerTypes = [
+          {
+            description: '오디오 파일',
+            accept: {
+              'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
             },
-          ],
-        })
+          },
+        ]
+        let handles: FileSystemFileHandle[]
+        try {
+          handles = await win.showOpenFilePicker({
+            multiple: false,
+            ...(startIn ? { startIn } : { id: 'kremble-workspace' }),
+            types: pickerTypes,
+          })
+        } catch (innerErr) {
+          if ((innerErr as Error).name === 'AbortError' || !startIn) {
+            throw innerErr
+          }
+          handles = await win.showOpenFilePicker({
+            multiple: false,
+            id: 'kremble-workspace',
+            types: pickerTypes,
+          })
+        }
         const files = await Promise.all(handles.map((h) => h.getFile()))
         await handleImportMusic(files, handles)
         return
@@ -1629,6 +1810,43 @@ function Editor() {
     setVideoClips(res.clips)
     setTextClips([...res.texts, ...lockedTexts])
   }, [videoClips, textClips, videoTrackLocked, lockedCaptionLayers, pushHistory])
+
+  const handleToggleExtract = useCallback(() => {
+    if (videoClips.length === 0 || videoTrackLocked) return
+    if (extractStart === null) {
+      setExtractStart(playhead)
+      return
+    }
+    const unlockedTexts = textClips.filter(
+      (t) => !lockedCaptionLayers.includes(t.layer ?? 0),
+    )
+    const lockedTexts = textClips.filter((t) =>
+      lockedCaptionLayers.includes(t.layer ?? 0),
+    )
+    const res = extractRangeLinked(
+      videoClips,
+      unlockedTexts,
+      extractStart,
+      playhead,
+      () => nextId('vclip'),
+    )
+    setExtractStart(null)
+    if (res.nextPlayhead === null) return
+    pushHistory()
+    setVideoClips(res.clips)
+    setTextClips([...res.texts, ...lockedTexts])
+    setPlayhead(res.nextPlayhead)
+    const nextActive = findActiveVideoClip(res.clips, res.nextPlayhead)
+    setSelection(nextActive ? { kind: 'video', id: nextActive.id } : null)
+  }, [
+    extractStart,
+    playhead,
+    videoClips,
+    textClips,
+    videoTrackLocked,
+    lockedCaptionLayers,
+    pushHistory,
+  ])
 
   const handleCopySelected = useCallback(() => {
     const multiCount =
@@ -2067,6 +2285,11 @@ function Editor() {
           e.preventDefault()
           if (!isPlaying) togglePlay()
         }
+      } else if (e.key === 'f' || e.key === 'F') {
+        if (!mod && isPlaying) {
+          e.preventDefault()
+          setPlaybackRate((r) => (r === 2 ? 1 : 2))
+        }
       } else if (e.key === 'q' || e.key === 'Q' || e.key === '[') {
         e.preventDefault()
         handleTrimLeft()
@@ -2078,6 +2301,14 @@ function Editor() {
           e.preventDefault()
           handleSplit()
         }
+      } else if (e.key === 'e' || e.key === 'E') {
+        if (!mod) {
+          e.preventDefault()
+          handleToggleExtract()
+        }
+      } else if (e.key === 'Escape' && extractStart !== null) {
+        e.preventDefault()
+        setExtractStart(null)
       } else if (e.key === 't' || e.key === 'T') {
         if (!mod) {
           e.preventDefault()
@@ -2129,14 +2360,14 @@ function Editor() {
         setPlayhead(totalDuration)
       } else if (e.key === '=' || e.key === '+') {
         e.preventDefault()
-        setPxPerSec((z) => Math.min(240, z + 15))
+        setPxPerSec((z) => stepTimelineZoom(z, 1))
       } else if (e.key === '-') {
         e.preventDefault()
-        setPxPerSec((z) => Math.max(5, z - 15))
+        setPxPerSec((z) => stepTimelineZoom(z, -1))
       } else if (e.key === '\\') {
         e.preventDefault()
         if (totalDuration > 0) {
-          setPxPerSec(Math.max(5, Math.min(240, Math.round(700 / totalDuration))))
+          setPxPerSec(clampTimelineZoom(Math.round((700 / totalDuration) * 10) / 10))
         }
       } else if (e.code === 'Backquote') {
         e.preventDefault()
@@ -2155,6 +2386,8 @@ function Editor() {
     handleTrimLeft,
     handleTrimRight,
     handleSplit,
+    handleToggleExtract,
+    extractStart,
     handleAddText,
     handleDeleteSelected,
     toggleFullscreen,
@@ -2218,6 +2451,7 @@ function Editor() {
         musicTrackMuted: withoutBgm ? true : musicTrackMuted,
         signal: controller.signal,
         onProgress: (progress, status) => {
+          if (controller.signal.aborted) return
           setExportState((prev) => ({ ...prev, progress, status }))
         },
       })
@@ -2358,7 +2592,7 @@ function Editor() {
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 font-semibold text-sm">
             <Film className="w-4 h-4 text-sky-400" />
-            <span>Kremble Cut</span>
+            <span>KrembleCut</span>
           </div>
         </div>
 
@@ -3061,6 +3295,20 @@ function Editor() {
               {formatTimecode(playhead, DEFAULT_FPS)} /{' '}
               {formatTimecode(totalDuration, DEFAULT_FPS)}
             </span>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => setPlaybackRate((r) => (r === 2 ? 1 : 2))}
+              className={`h-7 px-2 font-mono text-[11px] ${
+                playbackRate === 2
+                  ? 'border-amber-500/70 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                  : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+              }`}
+              title="재생 속도 1x / 2x 토글 (재생 중 단축키: F)"
+            >
+              {playbackRate}x
+            </Button>
             <Button
               type="button"
               size="sm"
@@ -4430,14 +4678,21 @@ function Editor() {
 
               {/* Transition Effect Controls (Dynamic Text / Caption) */}
               <div className="pt-2 border-t border-zinc-800/80 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
+                <div className="space-y-1.5">
                   <Label className="text-xs text-zinc-300">트랜지션 효과</Label>
-                  <div className="grid grid-cols-3 gap-1">
+                  <div className="grid grid-cols-5 gap-1">
                     {(
                       [
                         { key: 'none', label: '없음' },
                         { key: 'shrink', label: '축소' },
                         { key: 'grow', label: '확대' },
+                        { key: 'slide', label: '슬라이드' },
+                        { key: 'pop', label: '팝' },
+                        { key: 'slam', label: '슬램' },
+                        { key: 'wipe', label: '와이프' },
+                        { key: 'tracking', label: '자간' },
+                        { key: 'blur-in', label: '블러' },
+                        { key: 'tilt', label: '틸트' },
                       ] as const
                     ).map((opt) => {
                       const active =
@@ -4448,7 +4703,7 @@ function Editor() {
                           type="button"
                           size="xs"
                           variant={active ? 'default' : 'outline'}
-                          className={`h-6 px-2 text-[11px] ${
+                          className={`h-6 px-1 text-[11px] ${
                             active
                               ? 'bg-amber-600 hover:bg-amber-700 text-white'
                               : 'border-zinc-700 text-zinc-300'
@@ -4778,8 +5033,10 @@ function Editor() {
               </p>
               <ul className="space-y-1 text-[11px]">
                 <li>• Space / K / L: 재생 · 일시정지</li>
+                <li>• F (재생 중): 2배속 / 정속 토글</li>
                 <li>• Q / W: 클립 왼쪽 / 오른쪽 자르기</li>
                 <li>• Ctrl+K (또는 S): 클립 분리하기</li>
+                <li>• E (Esc 취소): 구간 들어내기 (시작/종료)</li>
                 <li>• ← / → (Shift: 5프레임): 프레임 이동</li>
                 <li>• ↑ / ↓: 이전 / 다음 클립 경계 이동</li>
                 <li>• Home / End: 처음 / 끝으로 이동</li>
@@ -4799,7 +5056,7 @@ function Editor() {
       </div>
 
       {/* Bottom: Multi-track Timeline */}
-      <div data-guide="timeline">
+      <div data-guide="timeline" className="w-full min-w-0 shrink-0">
         <Timeline
         playhead={playhead}
         totalDuration={totalDuration}
@@ -4825,6 +5082,9 @@ function Editor() {
         onTrimLeft={handleTrimLeft}
         onTrimRight={handleTrimRight}
         onSplit={handleSplit}
+        extractStart={extractStart}
+        onToggleExtract={handleToggleExtract}
+        onCancelExtract={() => setExtractStart(null)}
         onRemoveGaps={handleRemoveGaps}
         onAddText={handleAddText}
         onAddDynamicText={handleAddDynamicText}
@@ -4998,7 +5258,7 @@ function Editor() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base">
               <Film className="w-5 h-5 text-sky-400" />
-              Kremble Cut 시작하기
+              KrembleCut 시작하기
             </DialogTitle>
             <DialogDescription className="text-zinc-400 text-xs">
               새 프로젝트의 작업 폴더와 파일 이름을 설정하거나, 화면 구성
@@ -5143,7 +5403,13 @@ function Editor() {
                 size="sm"
                 variant="outline"
                 className="border-zinc-700 text-zinc-200 hover:bg-zinc-800"
-                onClick={() => exportAbortRef.current?.abort()}
+                onClick={() => {
+                  setExportState((prev) => ({
+                    ...prev,
+                    status: '취소 중...',
+                  }))
+                  exportAbortRef.current?.abort()
+                }}
               >
                 <X className="w-3.5 h-3.5 mr-1" />
                 취소

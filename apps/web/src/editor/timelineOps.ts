@@ -410,6 +410,118 @@ export function removeGaps(clips: VideoClip[]): VideoClip[] {
 }
 
 /**
+ * Linked ripple extract: removes [rangeStart, rangeEnd] across video clips and linked text clips,
+ * splitting clips that span the extracted range and rippling subsequent clips left by the removed duration.
+ */
+export function extractRangeLinked(
+  clips: VideoClip[],
+  texts: TextClip[],
+  rangeStart: number,
+  rangeEnd: number,
+  createVideoId: () => string,
+): { clips: VideoClip[]; texts: TextClip[]; nextPlayhead: number | null } {
+  const start = Math.max(0, Math.min(rangeStart, rangeEnd))
+  const end = Math.max(0, Math.max(rangeStart, rangeEnd))
+  const cutDur = end - start
+  if (cutDur < MIN_CLIP_DURATION) {
+    return { clips, texts, nextPlayhead: null }
+  }
+
+  const nextClips: VideoClip[] = []
+  for (const c of clips) {
+    const cStart = c.timelineStart
+    const cEnd = cStart + c.duration
+    if (cEnd <= start + 0.001) {
+      nextClips.push(c)
+    } else if (cStart >= end - 0.001) {
+      nextClips.push({
+        ...c,
+        timelineStart: Math.max(start, cStart - cutDur),
+      })
+    } else if (cStart < start - 0.001 && cEnd > end + 0.001) {
+      const leftDur = start - cStart
+      const rightDur = cEnd - end
+      if (leftDur >= MIN_CLIP_DURATION) {
+        nextClips.push({
+          ...c,
+          duration: leftDur,
+        })
+      }
+      if (rightDur >= MIN_CLIP_DURATION) {
+        nextClips.push({
+          ...c,
+          id: createVideoId(),
+          timelineStart: start,
+          duration: rightDur,
+          sourceStart: c.sourceStart + (end - cStart),
+        })
+      }
+    } else if (cStart < start - 0.001) {
+      const leftDur = start - cStart
+      if (leftDur >= MIN_CLIP_DURATION) {
+        nextClips.push({
+          ...c,
+          duration: leftDur,
+        })
+      }
+    } else if (cEnd > end + 0.001) {
+      const rightDur = cEnd - end
+      if (rightDur >= MIN_CLIP_DURATION) {
+        nextClips.push({
+          ...c,
+          timelineStart: start,
+          duration: rightDur,
+          sourceStart: c.sourceStart + (end - cStart),
+        })
+      }
+    }
+    // Else: entirely inside [start, end] -> drop
+  }
+
+  const nextTexts: TextClip[] = []
+  for (const t of texts) {
+    const tStart = t.timelineStart
+    const tEnd = tStart + t.duration
+    if (tEnd <= start + 0.001) {
+      nextTexts.push(t)
+    } else if (tStart >= end - 0.001) {
+      nextTexts.push({
+        ...t,
+        timelineStart: Math.max(start, tStart - cutDur),
+      })
+    } else if (tStart < start - 0.001 && tEnd > end + 0.001) {
+      const nextDur = t.duration - cutDur
+      if (nextDur >= MIN_CLIP_DURATION) {
+        nextTexts.push({
+          ...t,
+          duration: nextDur,
+        })
+      }
+    } else if (tStart < start - 0.001) {
+      const leftDur = start - tStart
+      if (leftDur >= MIN_CLIP_DURATION) {
+        nextTexts.push({
+          ...t,
+          duration: leftDur,
+        })
+      }
+    } else if (tEnd > end + 0.001) {
+      const rightDur = tEnd - end
+      if (rightDur >= MIN_CLIP_DURATION) {
+        nextTexts.push({
+          ...t,
+          timelineStart: start,
+          duration: rightDur,
+        })
+      }
+    }
+    // Else: entirely inside [start, end] -> drop
+  }
+
+  return { clips: nextClips, texts: nextTexts, nextPlayhead: start }
+}
+
+/**
  * Compute background music gain at `time` relative to `totalVideoDuration`.
  * Applies automatic fade-in [0, fadeInSec] and fade-out [totalDuration - fadeOutSec, totalDuration].
  */
@@ -441,4 +553,51 @@ export function formatTimecode(seconds: number, fps = 30): string {
   const secs = Math.floor(clamped % 60)
   const frames = Math.floor((clamped % 1) * fps)
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(frames).padStart(2, '0')}`
+}
+
+export const TIMELINE_ZOOM_LEVELS = [
+  1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 18, 22, 27, 33, 40, 48, 58, 70, 85,
+  102, 122, 146, 175, 205, 240,
+] as const
+
+export const MIN_TIMELINE_ZOOM = TIMELINE_ZOOM_LEVELS[0]
+export const MAX_TIMELINE_ZOOM =
+  TIMELINE_ZOOM_LEVELS[TIMELINE_ZOOM_LEVELS.length - 1]
+
+export function clampTimelineZoom(val: number): number {
+  if (!Number.isFinite(val)) return MIN_TIMELINE_ZOOM
+  return Math.max(MIN_TIMELINE_ZOOM, Math.min(MAX_TIMELINE_ZOOM, val))
+}
+
+export function getNearestZoomIndex(pxPerSec: number): number {
+  const clamped = clampTimelineZoom(pxPerSec)
+  const logVal = Math.log(clamped)
+  let bestIdx = 0
+  let bestDiff = Infinity
+  for (let i = 0; i < TIMELINE_ZOOM_LEVELS.length; i++) {
+    const diff = Math.abs(Math.log(TIMELINE_ZOOM_LEVELS[i]) - logVal)
+    if (diff < bestDiff) {
+      bestDiff = diff
+      bestIdx = i
+    }
+  }
+  return bestIdx
+}
+
+export function stepTimelineZoom(current: number, direction: 1 | -1): number {
+  const clamped = clampTimelineZoom(current)
+  if (direction === 1) {
+    for (let i = 0; i < TIMELINE_ZOOM_LEVELS.length; i++) {
+      if (TIMELINE_ZOOM_LEVELS[i] > clamped + 0.01) {
+        return TIMELINE_ZOOM_LEVELS[i]
+      }
+    }
+    return MAX_TIMELINE_ZOOM
+  }
+  for (let i = TIMELINE_ZOOM_LEVELS.length - 1; i >= 0; i--) {
+    if (TIMELINE_ZOOM_LEVELS[i] < clamped - 0.01) {
+      return TIMELINE_ZOOM_LEVELS[i]
+    }
+  }
+  return MIN_TIMELINE_ZOOM
 }
