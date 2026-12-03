@@ -1,11 +1,21 @@
 import { describe, expect, it } from 'vitest'
-import { computeTextTransitionState, formatStopwatchTime } from './render'
+import {
+  computeTextTransitionState,
+  formatNumberCounterText,
+  formatStopwatchTime,
+} from './render'
 import {
   TIMELINE_ZOOM_LEVELS,
   computeMusicGainAtTime,
   extractRangeLinked,
+  formatCounterDisplayText,
+  getCounterBoundaries,
+  getCounterStepValues,
   getNearestZoomIndex,
+  moveCounterBoundary,
   removeGaps,
+  resolveCounterStateAtTime,
+  setCounterBoundaryAndRedistributeRest,
   splitClipAtTime,
   stepTimelineZoom,
   trimClipLeft,
@@ -224,7 +234,7 @@ describe('timelineOps', () => {
     ])
   })
 
-  it('computes slide, pop, slam, wipe, tracking, blur-in, and tilt transitions with stay/fade-out', () => {
+  it('computes slide, pop, slam, wipe, tracking, blur-reveal, and tilt transitions with stay/fade-out', () => {
     const slideMid = computeTextTransitionState({
       transition: 'slide',
       transitionDuration: 2,
@@ -280,18 +290,20 @@ describe('timelineOps', () => {
     expect(trackingFade.alpha).toBeLessThan(0.1)
 
     const blurStart = computeTextTransitionState({
-      transition: 'blur-in',
+      transition: 'blur-reveal',
       transitionDuration: 2,
       transitionEndBehavior: 'stay',
       elapsed: 0,
     })
     const blurFadeEnd = computeTextTransitionState({
-      transition: 'blur-in',
+      transition: 'blur-reveal',
       transitionDuration: 2,
       transitionEndBehavior: 'fade-out',
       elapsed: 1.8,
     })
-    expect(blurStart.blurFactor).toBeGreaterThan(0.2)
+    expect(blurStart.revealProgress).toBe(0)
+    expect(blurStart.blurFactor).toBe(0)
+    expect(blurFadeEnd.revealProgress).toBe(1)
     expect(blurFadeEnd.blurFactor).toBeGreaterThan(0.1)
 
     const tiltStart = computeTextTransitionState({
@@ -311,6 +323,59 @@ describe('timelineOps', () => {
     expect(tiltEnd.alpha).toBe(0)
   })
 
+  it('formats number counter text and evaluates all 10 new text transitions in stay and fade-out modes', () => {
+    expect(formatNumberCounterText('95lb', 0)).toBe('0lb')
+    expect(formatNumberCounterText('95lb', 1)).toBe('95lb')
+    expect(formatNumberCounterText('1,250kcal', 0)).toBe('0kcal')
+    expect(formatNumberCounterText('1,250kcal', 0.5)).toMatch(/^\d,\d{3}kcal$|^\d{3}kcal$/)
+    expect(formatNumberCounterText('12.50kg / 05회', 0)).toBe('0.00kg / 00회')
+    expect(formatNumberCounterText('12.50kg / 05회', 1)).toBe('12.50kg / 05회')
+
+    const newEffects = [
+      'typewriter',
+      'split-letters',
+      'gradient-sweep',
+      'blur-reveal',
+      'word-rotator',
+      'flip-3d',
+      'wave',
+      'marker-highlight',
+      'underline-draw',
+      'number-counter',
+    ] as const
+
+    for (const fx of newEffects) {
+      const stayMid = computeTextTransitionState({
+        transition: fx,
+        transitionDuration: 2,
+        transitionEndBehavior: 'stay',
+        elapsed: 1,
+      })
+      expect(stayMid.scale).toBe(1)
+      expect(stayMid.progress).toBeCloseTo(0.5)
+      expect(stayMid.revealProgress).toBeCloseTo(0.5)
+      expect(stayMid.alpha).toBe(1)
+
+      const fadeRevealDone = computeTextTransitionState({
+        transition: fx,
+        transitionDuration: 2,
+        transitionEndBehavior: 'fade-out',
+        elapsed: 1.3,
+      })
+      expect(fadeRevealDone.revealProgress).toBe(1)
+      expect(fadeRevealDone.alpha).toBeGreaterThan(0)
+      expect(fadeRevealDone.alpha).toBeLessThan(1)
+
+      const fadeEnd = computeTextTransitionState({
+        transition: fx,
+        transitionDuration: 2,
+        transitionEndBehavior: 'fade-out',
+        elapsed: 2,
+      })
+      expect(fadeEnd.alpha).toBe(0)
+    }
+  })
+
   it('steps through the logarithmic timeline zoom ladder cleanly', () => {
     expect(stepTimelineZoom(10, 1)).toBe(12)
     expect(stepTimelineZoom(10, -1)).toBe(8)
@@ -323,5 +388,63 @@ describe('timelineOps', () => {
     expect(TIMELINE_ZOOM_LEVELS[idx]).toBe(48)
     expect(getNearestZoomIndex(0.2)).toBe(0)
     expect(getNearestZoomIndex(500)).toBe(TIMELINE_ZOOM_LEVELS.length - 1)
+  })
+
+  it('computes counter step values, boundaries, playhead marking, and display formatting', () => {
+    expect(getCounterStepValues(1, 5)).toEqual([1, 2, 3, 4, 5])
+    expect(getCounterStepValues(5, 2)).toEqual([5, 4, 3, 2])
+    expect(getCounterStepValues(3, 3)).toEqual([3])
+
+    const even = getCounterBoundaries(1, 5)
+    expect(even).toEqual([0.2, 0.4, 0.6, 0.8])
+
+    const sanitized = getCounterBoundaries(1, 4, [0.9, 0.1])
+    expect(sanitized[0]).toBeGreaterThan(0)
+    expect(sanitized[1]).toBeGreaterThan(sanitized[0])
+    expect(sanitized[1]).toBeLessThan(1)
+
+    const moved = moveCounterBoundary(even, 1, 0.05, 0.02)
+    expect(moved[1]).toBeCloseTo(0.22)
+    const clampedUpper = moveCounterBoundary(even, 1, 0.9, 0.02)
+    expect(clampedUpper[1]).toBeCloseTo(0.58)
+
+    const marked = setCounterBoundaryAndRedistributeRest(even, 0, 0.4, 0.01)
+    expect(marked[0]).toBeCloseTo(0.4)
+    expect(marked[1]).toBeCloseTo(0.55)
+    expect(marked[2]).toBeCloseTo(0.7)
+    expect(marked[3]).toBeCloseTo(0.85)
+
+    const stateStart = resolveCounterStateAtTime(
+      {
+        timelineStart: 10,
+        duration: 10,
+        counterStart: 1,
+        counterEnd: 5,
+        counterBoundaries: marked,
+      },
+      10,
+    )
+    expect(stateStart.value).toBe(1)
+    expect(stateStart.prevValue).toBeNull()
+    expect(stateStart.stepDurationSec).toBeCloseTo(4)
+
+    const stateSecond = resolveCounterStateAtTime(
+      {
+        timelineStart: 10,
+        duration: 10,
+        counterStart: 1,
+        counterEnd: 5,
+        counterBoundaries: marked,
+      },
+      14.5,
+    )
+    expect(stateSecond.value).toBe(2)
+    expect(stateSecond.prevValue).toBe(1)
+    expect(stateSecond.stepElapsedSec).toBeCloseTo(0.5)
+
+    expect(formatCounterDisplayText('{n}회', 3)).toBe('3회')
+    expect(formatCounterDisplayText('{n}/5', 2)).toBe('2/5')
+    expect(formatCounterDisplayText('REP 0', 7)).toBe('REP 7')
+    expect(formatCounterDisplayText('', 4)).toBe('4')
   })
 })

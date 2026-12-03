@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeftToLine,
   ArrowRightToLine,
+  Hash,
   Lock,
   Music,
   Scissors,
@@ -24,7 +25,10 @@ import {
   clampTimelineZoom,
   findActiveVideoClip,
   formatTimecode,
+  getCounterBoundaries,
+  getCounterStepValues,
   getNearestZoomIndex,
+  moveCounterBoundary,
   stepTimelineZoom,
 } from '#/editor/timelineOps'
 import {
@@ -62,6 +66,8 @@ interface TimelineProps {
   onAddText: () => void
   onAddDynamicText?: () => void
   onAddTimerText?: () => void
+  onAddCounterText?: () => void
+  onUpdateCounterBoundaries?: (id: string, nextBoundaries: number[]) => void
   onDeleteSelected: () => void
   onBeginDrag?: () => void
   onMoveVideoClip: (id: string, nextStart: number) => void
@@ -117,6 +123,8 @@ export function Timeline({
   onAddText,
   onAddDynamicText,
   onAddTimerText,
+  onAddCounterText,
+  onUpdateCounterBoundaries,
   onDeleteSelected,
   onBeginDrag,
   onMoveVideoClip,
@@ -156,6 +164,15 @@ export function Timeline({
     height: number
   } | null>(null)
   const [snapLineTime, setSnapLineTime] = useState<number | null>(null)
+  const counterDragRef = useRef<{
+    clipId: string
+    boundaryIdx: number
+    startX: number
+    origBoundaries: number[]
+    clipStart: number
+    clipDuration: number
+    clipWidthPx: number
+  } | null>(null)
   const dragRef = useRef<{
     kind: 'video' | 'text'
     mode: 'move' | 'resize-left' | 'resize-right'
@@ -677,6 +694,19 @@ export function Timeline({
               타이머 초시계
             </Button>
           )}
+          {onAddCounterText && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onAddCounterText}
+              className="h-7 px-2.5 text-xs border-cyan-600/50 bg-zinc-900 hover:bg-cyan-950/40 text-cyan-200"
+              title="시작/종료 숫자 및 구간 유지 시간을 조절할 수 있는 카운터 추가"
+            >
+              <Hash className="w-3.5 h-3.5 mr-1 text-cyan-400" />
+              카운터
+            </Button>
+          )}
 
           <Button
             type="button"
@@ -1066,7 +1096,9 @@ export function Timeline({
                         onPointerUp={endClipDrag}
                         onPointerCancel={endClipDrag}
                         style={{ left: `${left}px`, width: `${width}px` }}
-                        className={`group absolute top-1 bottom-1 rounded px-2.5 flex items-center text-left text-xs truncate border transition-colors ${
+                        className={`group absolute top-1 bottom-1 rounded ${
+                          t.isCounter ? 'px-0 overflow-hidden' : 'px-2.5'
+                        } flex items-center text-left text-xs truncate border transition-colors ${
                           lockedCaptionLayers.includes(layerIdx)
                             ? 'opacity-65 cursor-not-allowed'
                             : 'cursor-grab active:cursor-grabbing'
@@ -1076,12 +1108,16 @@ export function Timeline({
                               ? 'bg-amber-600/40 border-amber-400 text-white ring-1 ring-amber-400/50'
                               : t.isTimer
                                 ? 'bg-emerald-600/40 border-emerald-400 text-white ring-1 ring-emerald-400/50'
-                                : 'bg-violet-600/40 border-violet-400 text-white ring-1 ring-violet-400/50'
+                                : t.isCounter
+                                  ? 'bg-cyan-600/40 border-cyan-400 text-white ring-1 ring-cyan-400/50'
+                                  : 'bg-violet-600/40 border-violet-400 text-white ring-1 ring-violet-400/50'
                             : t.isDynamic
                               ? 'bg-amber-950/60 border-amber-700/60 text-amber-200 hover:border-amber-500'
                               : t.isTimer
                                 ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-200 hover:border-emerald-500'
-                                : 'bg-violet-950/60 border-violet-700/60 text-violet-200 hover:border-violet-500'
+                                : t.isCounter
+                                  ? 'bg-cyan-950/60 border-cyan-700/60 text-cyan-200 hover:border-cyan-500'
+                                  : 'bg-violet-950/60 border-violet-700/60 text-violet-200 hover:border-violet-500'
                         }`}
                       >
                         <div
@@ -1116,18 +1152,153 @@ export function Timeline({
                             const nextDuration = Math.max(0.1, end - nextStart)
                             onResizeTextClip(t.id, nextStart, nextDuration)
                           }}
-                          className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-violet-400/50 rounded-l"
+                          className="absolute left-0 top-0 bottom-0 z-30 w-2 cursor-ew-resize hover:bg-violet-400/50 rounded-l"
                           title="왼쪽 경계 드래그로 시작/길이 조절 (더블클릭: 현재 영상 클립 왼쪽 맞춤)"
                         />
-                        <span className="truncate pointer-events-none flex items-center gap-1">
-                          {t.isDynamic && (
-                            <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
-                          )}
-                          {t.isTimer && (
-                            <Timer className="w-3 h-3 text-emerald-300 shrink-0" />
-                          )}
-                          {t.text || '(빈 캡션)'}
-                        </span>
+                        {t.isCounter ? (
+                          (() => {
+                            const cStart = t.counterStart ?? 1
+                            const cEnd = t.counterEnd ?? 5
+                            const cValues = getCounterStepValues(cStart, cEnd)
+                            const cBounds = getCounterBoundaries(
+                              cStart,
+                              cEnd,
+                              t.counterBoundaries,
+                            )
+                            const isLocked = lockedCaptionLayers.includes(layerIdx)
+                            const anyVisibleCell = cValues.some((_, idx) => {
+                              const sB = idx === 0 ? 0 : cBounds[idx - 1]
+                              const eB = idx === cValues.length - 1 ? 1 : cBounds[idx]
+                              return (eB - sB) * width >= 18
+                            })
+                            return (
+                              <>
+                                <div className="pointer-events-none absolute inset-0 flex">
+                                  {cValues.map((val, idx) => {
+                                    const sB = idx === 0 ? 0 : cBounds[idx - 1]
+                                    const eB =
+                                      idx === cValues.length - 1 ? 1 : cBounds[idx]
+                                    const cellW = (eB - sB) * width
+                                    return (
+                                      <div
+                                        key={`cell-${idx}`}
+                                        style={{
+                                          left: `${sB * 100}%`,
+                                          width: `${(eB - sB) * 100}%`,
+                                        }}
+                                        className={`absolute top-0 bottom-0 flex items-center justify-center font-mono text-[10px] font-semibold ${
+                                          idx % 2 === 1 ? 'bg-cyan-400/10' : ''
+                                        }`}
+                                      >
+                                        {cellW >= 18 && (
+                                          <span className="truncate px-0.5">{val}</span>
+                                        )}
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                                {!anyVisibleCell && (
+                                  <span className="truncate pointer-events-none px-2.5 flex items-center gap-1 font-mono text-[11px]">
+                                    <Hash className="w-3 h-3 text-cyan-300 shrink-0" />
+                                    {cStart}→{cEnd}
+                                  </span>
+                                )}
+                                {!isLocked &&
+                                  cBounds.map((b, bIdx) => (
+                                    <div
+                                      key={`cdiv-${bIdx}`}
+                                      onPointerDown={(e) => {
+                                        e.stopPropagation()
+                                        onSelect({ kind: 'text', id: t.id })
+                                        onBeginDrag?.()
+                                        e.currentTarget.setPointerCapture(
+                                          e.pointerId,
+                                        )
+                                        counterDragRef.current = {
+                                          clipId: t.id,
+                                          boundaryIdx: bIdx,
+                                          startX: e.clientX,
+                                          origBoundaries: cBounds,
+                                          clipStart: t.timelineStart,
+                                          clipDuration: t.duration,
+                                          clipWidthPx: Math.max(20, width),
+                                        }
+                                      }}
+                                      onPointerMove={(e) => {
+                                        const cd = counterDragRef.current
+                                        if (!cd || cd.clipId !== t.id || cd.boundaryIdx !== bIdx) {
+                                          return
+                                        }
+                                        e.stopPropagation()
+                                        const rawNorm =
+                                          cd.origBoundaries[bIdx] +
+                                          (e.clientX - cd.startX) / cd.clipWidthPx
+                                        let snappedNorm = rawNorm
+                                        let snapTargetTime: number | null = null
+                                        const rawTime =
+                                          cd.clipStart + rawNorm * cd.clipDuration
+                                        const snapDistSec = 8 / Math.max(1, pxPerSec)
+                                        let bestDist = snapDistSec
+                                        const candidates = [
+                                          playhead,
+                                          ...videoClips.flatMap((v) => [
+                                            v.timelineStart,
+                                            v.timelineStart + v.duration,
+                                          ]),
+                                        ]
+                                        for (const target of candidates) {
+                                          const dist = Math.abs(rawTime - target)
+                                          if (dist < bestDist) {
+                                            bestDist = dist
+                                            snapTargetTime = target
+                                            snappedNorm =
+                                              (target - cd.clipStart) /
+                                              Math.max(0.05, cd.clipDuration)
+                                          }
+                                        }
+                                        setSnapLineTime(snapTargetTime)
+                                        const minGap = Math.min(
+                                          0.02,
+                                          0.05 / Math.max(0.2, cd.clipDuration),
+                                        )
+                                        const nextBounds = moveCounterBoundary(
+                                          cd.origBoundaries,
+                                          bIdx,
+                                          snappedNorm,
+                                          minGap,
+                                        )
+                                        onUpdateCounterBoundaries?.(t.id, nextBounds)
+                                      }}
+                                      onPointerUp={(e) => {
+                                        e.stopPropagation()
+                                        counterDragRef.current = null
+                                        setSnapLineTime(null)
+                                      }}
+                                      onPointerCancel={() => {
+                                        counterDragRef.current = null
+                                        setSnapLineTime(null)
+                                      }}
+                                      style={{ left: `${b * 100}%` }}
+                                      className="group/div absolute top-0 bottom-0 z-20 w-2.5 -ml-[5px] cursor-col-resize flex justify-center"
+                                      title={`경계 드래그: '${cValues[bIdx]}' ↔ '${cValues[bIdx + 1]}' 유지 시간 조절`}
+                                    >
+                                      <div className="w-[1.5px] h-full bg-cyan-300/75 group-hover/div:bg-white transition-colors" />
+                                    </div>
+                                  ))}
+                              </>
+                            )
+                          })()
+                        ) : (
+                          <span className="truncate pointer-events-none flex items-center gap-1">
+                            {t.isDynamic && (
+                              <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
+                            )}
+                            {t.isTimer && (
+                              <Timer className="w-3 h-3 text-emerald-300 shrink-0" />
+                            )}
+                            {t.text || '(빈 캡션)'}
+                          </span>
+                        )}
                         <div
                           onPointerDown={(e) =>
                             startClipDrag(
@@ -1163,7 +1334,7 @@ export function Timeline({
                             )
                             onResizeTextClip(t.id, t.timelineStart, nextDuration)
                           }}
-                          className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-violet-400/50 rounded-r"
+                          className="absolute right-0 top-0 bottom-0 z-30 w-2 cursor-ew-resize hover:bg-violet-400/50 rounded-r"
                           title="오른쪽 경계 드래그로 길이 조절 (더블클릭: 현재 영상 클립 오른쪽 맞춤)"
                         />
                       </div>

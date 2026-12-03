@@ -80,9 +80,13 @@ import {
   findActiveVideoClip,
   findFreeTextLayer,
   formatTimecode,
+  getCounterBoundaries,
+  getCounterStepValues,
   getProjectDuration,
   getVideoTimelineDuration,
+  moveCounterBoundary,
   removeGapsLinked,
+  setCounterBoundaryAndRedistributeRest,
   splitClipAtTime,
   splitTextClipAtTime,
   stepTimelineZoom,
@@ -95,6 +99,7 @@ import {
   DEFAULT_TRANSITION_DURATION,
   detectResolutionTag,
   type AspectRatio,
+  type CounterStepEffectType,
   type MediaAsset,
   type MusicClip,
   type NineGridPosition,
@@ -230,6 +235,12 @@ function Editor() {
   playbackRateRef.current = playbackRate
   const [pxPerSec, setPxPerSec] = useState(50)
   const [prefsReady, setPrefsReady] = useState(false)
+  const [counterMarkStep, setCounterMarkStep] = useState(0)
+
+  const selectedTextId = selection?.kind === 'text' ? selection.id : null
+  useEffect(() => {
+    setCounterMarkStep(0)
+  }, [selectedTextId])
 
   interface HistorySnapshot {
     videoClips: VideoClip[]
@@ -2072,6 +2083,41 @@ function Editor() {
     setTextClips((prev) => [...prev, newText])
     setSelection({ kind: 'text', id })
     setMultiSelection({ videoIds: [], textIds: [] })
+  }, [playhead, activeVideoClip, textClips, aspectRatio, pushHistory])
+
+  const handleAddCounterText = useCallback(() => {
+    pushHistory()
+    const id = nextId('text')
+    const timelineStart = activeVideoClip ? activeVideoClip.timelineStart : playhead
+    const duration = activeVideoClip ? activeVideoClip.duration : 5
+    const layer = findFreeTextLayer(textClips, timelineStart, duration)
+    const defaultSize = 72
+    const newText: TextClip = {
+      id,
+      text: '{n}',
+      defaultColor: '#FFFFFF',
+      charColors: {},
+      fontSize: defaultSize,
+      fontWeight: 800,
+      strokeColor: '#000000',
+      strokeWidth: Number((defaultSize * 0.1).toFixed(1)),
+      backgroundColor: '',
+      timelineStart,
+      duration,
+      layer,
+      x: 0.5,
+      y: aspectRatio === '9:16' ? 0.16 : 0.13,
+      align: 'center',
+      isCounter: true,
+      counterStart: 1,
+      counterEnd: 5,
+      counterStepEffect: 'pop',
+      transition: 'none',
+    }
+    setTextClips((prev) => [...prev, newText])
+    setSelection({ kind: 'text', id })
+    setMultiSelection({ videoIds: [], textIds: [] })
+    setCounterMarkStep(0)
   }, [playhead, activeVideoClip, textClips, aspectRatio, pushHistory])
 
   const handleMarqueeSelect = useCallback(
@@ -4317,14 +4363,18 @@ function Editor() {
                       ? 'text-amber-400'
                       : selectedTextClip.isTimer
                         ? 'text-emerald-400'
-                        : 'text-violet-400'
+                        : selectedTextClip.isCounter
+                          ? 'text-cyan-400'
+                          : 'text-violet-400'
                   }`}
                 >
                   {selectedTextClip.isDynamic
                     ? '전체화면 텍스트 설정'
                     : selectedTextClip.isTimer
                       ? '타이머 초시계 설정'
-                      : '캡션 설정'}
+                      : selectedTextClip.isCounter
+                        ? '카운터 설정'
+                        : '캡션 설정'}
                 </h3>
                 <div className="flex items-center gap-1">
                   <Button
@@ -4385,6 +4435,327 @@ function Editor() {
                   클립 시작 위치부터 00:00.00으로 자동 카운트됩니다. &apos;00:00.00초&apos;처럼 앞뒤에 텍스트를 붙여도 동작합니다.
                 </p>
               )}
+
+              {selectedTextClip.isCounter &&
+                (() => {
+                  const cStart = selectedTextClip.counterStart ?? 1
+                  const cEnd = selectedTextClip.counterEnd ?? 5
+                  const cValues = getCounterStepValues(cStart, cEnd)
+                  const cBounds = getCounterBoundaries(
+                    cStart,
+                    cEnd,
+                    selectedTextClip.counterBoundaries,
+                  )
+                  const stepCount = cValues.length
+                  const maxMarkIdx = Math.max(0, stepCount - 2)
+                  const activeMarkIdx = Math.min(counterMarkStep, maxMarkIdx)
+                  const nextMarkValue =
+                    cValues[activeMarkIdx + 1] ?? cValues[stepCount - 1]
+                  const relNorm =
+                    (playhead - selectedTextClip.timelineStart) /
+                    Math.max(0.05, selectedTextClip.duration)
+                  const canMarkAtPlayhead =
+                    stepCount > 1 && relNorm > 0.005 && relNorm < 0.995
+                  const minGap = Math.min(
+                    0.02,
+                    0.05 / Math.max(0.2, selectedTextClip.duration),
+                  )
+                  const currentStepEffect: CounterStepEffectType =
+                    selectedTextClip.counterStepEffect ?? 'pop'
+
+                  return (
+                    <div className="space-y-3 rounded-md border border-cyan-800/50 bg-cyan-950/20 p-2.5">
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-cyan-200">
+                            시작 숫자
+                          </Label>
+                          <Input
+                            type="number"
+                            step={1}
+                            value={cStart}
+                            onChange={(e) => {
+                              const nextVal = Number(e.target.value)
+                              if (!Number.isFinite(nextVal)) return
+                              pushHistory()
+                              setCounterMarkStep(0)
+                              setTextClips((prev) =>
+                                prev.map((t) =>
+                                  t.id === selectedTextClip.id
+                                    ? {
+                                        ...t,
+                                        counterStart: Math.round(nextVal),
+                                        counterBoundaries: undefined,
+                                      }
+                                    : t,
+                                ),
+                              )
+                            }}
+                            className="h-8 bg-zinc-900 border-zinc-700 text-xs font-mono"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-cyan-200">
+                            종료 숫자
+                          </Label>
+                          <Input
+                            type="number"
+                            step={1}
+                            value={cEnd}
+                            onChange={(e) => {
+                              const nextVal = Number(e.target.value)
+                              if (!Number.isFinite(nextVal)) return
+                              pushHistory()
+                              setCounterMarkStep(0)
+                              setTextClips((prev) =>
+                                prev.map((t) =>
+                                  t.id === selectedTextClip.id
+                                    ? {
+                                        ...t,
+                                        counterEnd: Math.round(nextVal),
+                                        counterBoundaries: undefined,
+                                      }
+                                    : t,
+                                ),
+                              )
+                            }}
+                            className="h-8 bg-zinc-900 border-zinc-700 text-xs font-mono"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] text-zinc-400">
+                            표시 포맷 ({'{n}'} 자리에 숫자 출력)
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(
+                            [
+                              { label: '{n}', fmt: '{n}' },
+                              { label: '{n}회', fmt: '{n}회' },
+                              { label: `{n}/${cEnd}`, fmt: `{n}/${cEnd}` },
+                            ] as const
+                          ).map((preset) => (
+                            <Button
+                              key={preset.label}
+                              type="button"
+                              size="xs"
+                              variant={
+                                selectedTextClip.text === preset.fmt
+                                  ? 'default'
+                                  : 'outline'
+                              }
+                              className={`h-6 text-[11px] font-mono ${
+                                selectedTextClip.text === preset.fmt
+                                  ? 'bg-cyan-600 hover:bg-cyan-700 text-white'
+                                  : 'border-zinc-700 text-zinc-300'
+                              }`}
+                              onClick={() => {
+                                pushHistory()
+                                setTextClips((prev) =>
+                                  prev.map((t) =>
+                                    t.id === selectedTextClip.id
+                                      ? { ...t, text: preset.fmt }
+                                      : t,
+                                  ),
+                                )
+                              }}
+                            >
+                              {preset.label}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label className="text-[11px] text-cyan-200">
+                          숫자 변경 효과
+                        </Label>
+                        <div className="grid grid-cols-4 gap-1">
+                          {(
+                            [
+                              { key: 'none', label: '없음' },
+                              { key: 'pop', label: '팝' },
+                              { key: 'slam', label: '슬램' },
+                              { key: 'slide-up', label: '슬라이드' },
+                              { key: 'flip-3d', label: '3D 플립' },
+                              { key: 'blur-reveal', label: '블러' },
+                              { key: 'tilt', label: '틸트' },
+                            ] as const
+                          ).map((fx) => {
+                            const active = currentStepEffect === fx.key
+                            return (
+                              <Button
+                                key={fx.key}
+                                type="button"
+                                size="xs"
+                                variant={active ? 'default' : 'outline'}
+                                className={`h-6 px-1 text-[11px] ${
+                                  active
+                                    ? 'bg-cyan-600 hover:bg-cyan-700 text-white'
+                                    : 'border-zinc-700 text-zinc-300'
+                                }`}
+                                onClick={() => {
+                                  pushHistory()
+                                  setTextClips((prev) =>
+                                    prev.map((t) =>
+                                      t.id === selectedTextClip.id
+                                        ? { ...t, counterStepEffect: fx.key }
+                                        : t,
+                                    ),
+                                  )
+                                }}
+                              >
+                                {fx.label}
+                              </Button>
+                            )
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-2 pt-1 border-t border-cyan-900/50">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={!canMarkAtPlayhead}
+                            className="h-7 flex-1 text-[11px] border-cyan-600/60 bg-cyan-950/50 hover:bg-cyan-900/60 text-cyan-200 disabled:opacity-45"
+                            onClick={() => {
+                              if (!canMarkAtPlayhead) return
+                              pushHistory()
+                              const nextBounds =
+                                setCounterBoundaryAndRedistributeRest(
+                                  cBounds,
+                                  activeMarkIdx,
+                                  relNorm,
+                                  minGap,
+                                )
+                              setTextClips((prev) =>
+                                prev.map((t) =>
+                                  t.id === selectedTextClip.id
+                                    ? { ...t, counterBoundaries: nextBounds }
+                                    : t,
+                                ),
+                              )
+                              setCounterMarkStep((s) =>
+                                Math.min(maxMarkIdx, s + 1),
+                              )
+                            }}
+                            title="현재 플레이헤드 위치에서 다음 숫자로 전환되도록 맞춥니다"
+                          >
+                            플레이헤드에 &quot;{nextMarkValue}&quot; 찍기
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={stepCount <= 1 || !selectedTextClip.counterBoundaries}
+                            className="h-7 px-2 text-[11px] border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                            onClick={() => {
+                              pushHistory()
+                              setCounterMarkStep(0)
+                              setTextClips((prev) =>
+                                prev.map((t) =>
+                                  t.id === selectedTextClip.id
+                                    ? { ...t, counterBoundaries: undefined }
+                                    : t,
+                                ),
+                              )
+                            }}
+                          >
+                            균등 분배
+                          </Button>
+                        </div>
+
+                        {stepCount > 1 && (
+                          <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
+                            {cValues.map((val, idx) => {
+                              const sB = idx === 0 ? 0 : cBounds[idx - 1]
+                              const eB = idx === stepCount - 1 ? 1 : cBounds[idx]
+                              const stepStartTime =
+                                selectedTextClip.timelineStart +
+                                sB * selectedTextClip.duration
+                              const stepDurSec =
+                                (eB - sB) * selectedTextClip.duration
+                              const sliderMin =
+                                (idx === 0 ? 0 : cBounds[idx - 1]) + minGap
+                              const sliderMax =
+                                (idx === cBounds.length - 1
+                                  ? 1
+                                  : cBounds[idx + 1]) - minGap
+
+                              return (
+                                <div
+                                  key={`cstep-${idx}-${val}`}
+                                  className="space-y-1 rounded bg-zinc-900/70 px-2 py-1 border border-zinc-800/80"
+                                >
+                                  <div className="flex items-center justify-between text-[11px]">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="inline-flex min-w-6 items-center justify-center rounded bg-cyan-500/20 px-1 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                                        {val}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setIsPlaying(false)
+                                          setPlayhead(stepStartTime)
+                                          setCounterMarkStep(
+                                            Math.min(maxMarkIdx, idx),
+                                          )
+                                        }}
+                                        className="font-mono text-[10px] text-zinc-400 hover:text-cyan-300 underline"
+                                        title="이 숫자 시작 시점으로 이동"
+                                      >
+                                        {formatTimecode(stepStartTime, DEFAULT_FPS)}
+                                      </button>
+                                    </div>
+                                    <span className="font-mono text-[10px] text-zinc-300">
+                                      {stepDurSec.toFixed(2)}초 유지
+                                    </span>
+                                  </div>
+                                  {idx < cBounds.length && (
+                                    <Slider
+                                      min={sliderMin}
+                                      max={Math.max(sliderMin + 0.001, sliderMax)}
+                                      step={0.002}
+                                      value={[cBounds[idx]]}
+                                      onValueChange={(raw) => {
+                                        const v = Array.isArray(raw) ? raw[0] : raw
+                                        const nextBounds = moveCounterBoundary(
+                                          cBounds,
+                                          idx,
+                                          v,
+                                          minGap,
+                                        )
+                                        setTextClips((prev) =>
+                                          prev.map((t) =>
+                                            t.id === selectedTextClip.id
+                                              ? {
+                                                  ...t,
+                                                  counterBoundaries: nextBounds,
+                                                }
+                                              : t,
+                                          ),
+                                        )
+                                      }}
+                                      className="**:data-[slot=slider-track]:h-1 **:data-[slot=slider-track]:bg-zinc-700 **:data-[slot=slider-range]:bg-cyan-500"
+                                    />
+                                  )}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )}
+                        <p className="text-[10px] leading-relaxed text-zinc-400">
+                          타임라인 카운터 클립 안의 세로 경계선을 직접 드래그해도 유지 시간을 조절할 수 있습니다.
+                        </p>
+                      </div>
+                    </div>
+                  )
+                })()}
 
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
@@ -4677,215 +5048,66 @@ function Editor() {
               </div>
 
               {/* Transition Effect Controls (Dynamic Text / Caption) */}
-              <div className="pt-2 border-t border-zinc-800/80 space-y-2.5">
-                <div className="space-y-1.5">
-                  <Label className="text-xs text-zinc-300">트랜지션 효과</Label>
-                  <div className="grid grid-cols-5 gap-1">
-                    {(
-                      [
-                        { key: 'none', label: '없음' },
-                        { key: 'shrink', label: '축소' },
-                        { key: 'grow', label: '확대' },
-                        { key: 'slide', label: '슬라이드' },
-                        { key: 'pop', label: '팝' },
-                        { key: 'slam', label: '슬램' },
-                        { key: 'wipe', label: '와이프' },
-                        { key: 'tracking', label: '자간' },
-                        { key: 'blur-in', label: '블러' },
-                        { key: 'tilt', label: '틸트' },
-                      ] as const
-                    ).map((opt) => {
-                      const active =
-                        (selectedTextClip.transition ?? 'none') === opt.key
-                      return (
-                        <Button
-                          key={opt.key}
-                          type="button"
-                          size="xs"
-                          variant={active ? 'default' : 'outline'}
-                          className={`h-6 px-1 text-[11px] ${
-                            active
-                              ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                              : 'border-zinc-700 text-zinc-300'
-                          }`}
-                          onClick={() =>
-                            setTextClips((prev) =>
-                              prev.map((t) =>
-                                t.id === selectedTextClip.id
-                                  ? {
-                                      ...t,
-                                      transition: opt.key,
-                                      transitionDuration:
-                                        t.transitionDuration ?? DEFAULT_TRANSITION_DURATION,
-                                      transitionStartPos:
-                                        t.transitionStartPos ?? 'center',
-                                      transitionEndPos:
-                                        t.transitionEndPos ?? 'center',
-                                      transitionEndBehavior:
-                                        t.transitionEndBehavior ?? 'stay',
-                                    }
-                                  : t,
-                              ),
-                            )
-                          }
-                        >
-                          {opt.label}
-                        </Button>
-                      )
-                    })}
-                  </div>
-                </div>
+              {(() => {
+                const selectedTransition =
+                  (selectedTextClip.transition as string) === 'blur-in'
+                    ? 'blur-reveal'
+                    : (selectedTextClip.transition ?? 'none')
+                const needsAccentColor =
+                  selectedTransition === 'marker-highlight' ||
+                  selectedTransition === 'underline-draw' ||
+                  selectedTransition === 'gradient-sweep'
+                const defaultAccent =
+                  selectedTransition === 'marker-highlight'
+                    ? '#facc15'
+                    : selectedTransition === 'underline-draw'
+                      ? '#38bdf8'
+                      : '#ffffff'
+                const accentLabel =
+                  selectedTransition === 'marker-highlight'
+                    ? '형광펜 색상'
+                    : selectedTransition === 'underline-draw'
+                      ? '밑줄 색상'
+                      : '스윕 빛 색상'
+                const currentAccent =
+                  selectedTextClip.transitionAccentColor || defaultAccent
 
-                {(selectedTextClip.transition ?? 'none') !== 'none' && (
-                  <div className="space-y-2.5">
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-xs text-zinc-300">
-                        <span>트랜지션 유지 시간</span>
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="number"
-                            min={0.05}
-                            max={5}
-                            step={0.05}
-                            value={Number(
-                              (
-                                selectedTextClip.transitionDuration ?? DEFAULT_TRANSITION_DURATION
-                              ).toFixed(2),
-                            )}
-                            onChange={(e) => {
-                              const raw = Number(e.target.value)
-                              if (!Number.isFinite(raw)) return
-                              const val = Math.max(0.05, Math.min(5, raw))
-                              setTextClips((prev) =>
-                                prev.map((t) =>
-                                  t.id === selectedTextClip.id
-                                    ? { ...t, transitionDuration: val }
-                                    : t,
-                                ),
-                              )
-                            }}
-                            className="w-14 h-6 rounded bg-zinc-900 border border-zinc-700 px-1.5 text-right font-mono text-xs text-zinc-100 focus:border-amber-500 focus:outline-none"
-                          />
-                          <span className="text-[11px] text-zinc-500">초</span>
-                        </div>
-                      </div>
-                      <Slider
-                        min={0.05}
-                        max={3}
-                        step={0.05}
-                        value={[selectedTextClip.transitionDuration ?? DEFAULT_TRANSITION_DURATION]}
-                        onValueChange={(raw) => {
-                          const val = Array.isArray(raw) ? raw[0] : raw
-                          setTextClips((prev) =>
-                            prev.map((t) =>
-                              t.id === selectedTextClip.id
-                                ? { ...t, transitionDuration: val }
-                                : t,
-                            ),
-                          )
-                        }}
-                      />
-                    </div>
-
-                    {/* 9-grid Start & End Positions inside Safe Zone */}
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <Label className="text-[11px] text-zinc-400">
-                          시작 위치 (세이프존)
-                        </Label>
-                        <div className="grid grid-cols-3 gap-1">
-                          {NINE_GRID_POSITIONS.map((pos) => {
-                            const active =
-                              (selectedTextClip.transitionStartPos ??
-                                'center') === pos.id
-                            return (
-                              <Button
-                                key={`start-${pos.id}`}
-                                type="button"
-                                size="xs"
-                                variant={active ? 'default' : 'outline'}
-                                className={`h-6 px-0 text-[10px] ${
-                                  active
-                                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                                    : 'border-zinc-700 text-zinc-300'
-                                }`}
-                                onClick={() =>
-                                  setTextClips((prev) =>
-                                    prev.map((t) =>
-                                      t.id === selectedTextClip.id
-                                        ? { ...t, transitionStartPos: pos.id }
-                                        : t,
-                                    ),
-                                  )
-                                }
-                              >
-                                {pos.label}
-                              </Button>
-                            )
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="space-y-1">
-                        <Label className="text-[11px] text-zinc-400">
-                          마지막 위치 (세이프존)
-                        </Label>
-                        <div className="grid grid-cols-3 gap-1">
-                          {NINE_GRID_POSITIONS.map((pos) => {
-                            const active =
-                              (selectedTextClip.transitionEndPos ?? 'center') ===
-                              pos.id
-                            return (
-                              <Button
-                                key={`end-${pos.id}`}
-                                type="button"
-                                size="xs"
-                                variant={active ? 'default' : 'outline'}
-                                className={`h-6 px-0 text-[10px] ${
-                                  active
-                                    ? 'bg-sky-600 hover:bg-sky-700 text-white'
-                                    : 'border-zinc-700 text-zinc-300'
-                                }`}
-                                onClick={() =>
-                                  setTextClips((prev) =>
-                                    prev.map((t) =>
-                                      t.id === selectedTextClip.id
-                                        ? { ...t, transitionEndPos: pos.id }
-                                        : t,
-                                    ),
-                                  )
-                                }
-                              >
-                                {pos.label}
-                              </Button>
-                            )
-                          })}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* End Behavior: Stay vs Fade-out */}
-                    <div className="flex items-center justify-between gap-2">
-                      <Label className="text-[11px] text-zinc-300">
-                        트랜지션 종료 후
-                      </Label>
-                      <div className="grid grid-cols-2 gap-1">
+                return (
+                  <div className="pt-2 border-t border-zinc-800/80 space-y-2.5">
+                    <div className="space-y-1.5">
+                      <Label className="text-xs text-zinc-300">트랜지션 효과</Label>
+                      <div className="grid grid-cols-3 gap-1">
                         {(
                           [
-                            { key: 'stay', label: '그대로 유지' },
-                            { key: 'fade-out', label: '페이드아웃' },
+                            { key: 'none', label: '없음' },
+                            { key: 'shrink', label: '축소' },
+                            { key: 'grow', label: '확대' },
+                            { key: 'slide', label: '슬라이드' },
+                            { key: 'pop', label: '팝' },
+                            { key: 'slam', label: '슬램' },
+                            { key: 'wipe', label: '와이프' },
+                            { key: 'tracking', label: '자간' },
+                            { key: 'tilt', label: '틸트' },
+                            { key: 'typewriter', label: '타자기' },
+                            { key: 'split-letters', label: '글자 분리' },
+                            { key: 'gradient-sweep', label: '빛 스윕' },
+                            { key: 'blur-reveal', label: '블러 리빌' },
+                            { key: 'word-rotator', label: '단어 순환' },
+                            { key: 'flip-3d', label: '3D 플립' },
+                            { key: 'wave', label: '물결' },
+                            { key: 'marker-highlight', label: '형광펜' },
+                            { key: 'underline-draw', label: '밑줄' },
+                            { key: 'number-counter', label: '숫자 카운트' },
                           ] as const
                         ).map((opt) => {
-                          const active =
-                            (selectedTextClip.transitionEndBehavior ?? 'stay') ===
-                            opt.key
+                          const active = selectedTransition === opt.key
                           return (
                             <Button
                               key={opt.key}
                               type="button"
                               size="xs"
                               variant={active ? 'default' : 'outline'}
-                              className={`h-6 px-2 text-[11px] ${
+                              className={`h-6 px-1 text-[11px] ${
                                 active
                                   ? 'bg-amber-600 hover:bg-amber-700 text-white'
                                   : 'border-zinc-700 text-zinc-300'
@@ -4894,7 +5116,20 @@ function Editor() {
                                 setTextClips((prev) =>
                                   prev.map((t) =>
                                     t.id === selectedTextClip.id
-                                      ? { ...t, transitionEndBehavior: opt.key }
+                                      ? {
+                                          ...t,
+                                          transition: opt.key,
+                                          transitionDuration:
+                                            t.transitionDuration ?? DEFAULT_TRANSITION_DURATION,
+                                          transitionStartPos:
+                                            t.transitionStartPos ??
+                                            (t.isDynamic ? 'center' : undefined),
+                                          transitionEndPos:
+                                            t.transitionEndPos ??
+                                            (t.isDynamic ? 'center' : undefined),
+                                          transitionEndBehavior:
+                                            t.transitionEndBehavior ?? 'stay',
+                                        }
                                       : t,
                                   ),
                                 )
@@ -4905,10 +5140,287 @@ function Editor() {
                           )
                         })}
                       </div>
+                      {selectedTransition === 'word-rotator' && (
+                        <p className="text-[11px] text-amber-300/90">
+                          줄바꿈(Enter)으로 구분된 각 줄이 순서대로 순환합니다.
+                        </p>
+                      )}
+                      {selectedTransition === 'number-counter' && (
+                        <p className="text-[11px] text-amber-300/90">
+                          텍스트 안의 숫자(예: 95lb, 1,250kcal)를 0부터 자동 카운트업합니다.
+                        </p>
+                      )}
                     </div>
+
+                    {selectedTransition !== 'none' && (
+                      <div className="space-y-2.5">
+                        {needsAccentColor && (
+                          <div className="flex items-center justify-between gap-2 rounded bg-zinc-900/70 px-2 py-1.5 border border-zinc-800">
+                            <span className="text-xs text-zinc-300">
+                              {accentLabel}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {[
+                                '#facc15',
+                                '#4ade80',
+                                '#38bdf8',
+                                '#f472b6',
+                                '#fb923c',
+                                '#ffffff',
+                              ].map((swatch) => (
+                                <button
+                                  key={swatch}
+                                  type="button"
+                                  onClick={() =>
+                                    setTextClips((prev) =>
+                                      prev.map((t) =>
+                                        t.id === selectedTextClip.id
+                                          ? { ...t, transitionAccentColor: swatch }
+                                          : t,
+                                      ),
+                                    )
+                                  }
+                                  className={`w-4 h-4 rounded-full border ${
+                                    currentAccent.toLowerCase() === swatch
+                                      ? 'border-white ring-1 ring-amber-400 scale-110'
+                                      : 'border-zinc-600'
+                                  }`}
+                                  style={{ backgroundColor: swatch }}
+                                  title={swatch}
+                                />
+                              ))}
+                              <input
+                                type="color"
+                                value={currentAccent}
+                                onChange={(e) =>
+                                  setTextClips((prev) =>
+                                    prev.map((t) =>
+                                      t.id === selectedTextClip.id
+                                        ? {
+                                            ...t,
+                                            transitionAccentColor: e.target.value,
+                                          }
+                                        : t,
+                                    ),
+                                  )
+                                }
+                                className="w-5 h-5 rounded bg-transparent cursor-pointer"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-xs text-zinc-300">
+                            <span>트랜지션 유지 시간</span>
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="number"
+                                min={0.05}
+                                max={5}
+                                step={0.05}
+                                value={Number(
+                                  (
+                                    selectedTextClip.transitionDuration ?? DEFAULT_TRANSITION_DURATION
+                                  ).toFixed(2),
+                                )}
+                                onChange={(e) => {
+                                  const raw = Number(e.target.value)
+                                  if (!Number.isFinite(raw)) return
+                                  const val = Math.max(0.05, Math.min(5, raw))
+                                  setTextClips((prev) =>
+                                    prev.map((t) =>
+                                      t.id === selectedTextClip.id
+                                        ? { ...t, transitionDuration: val }
+                                        : t,
+                                    ),
+                                  )
+                                }}
+                                className="w-14 h-6 rounded bg-zinc-900 border border-zinc-700 px-1.5 text-right font-mono text-xs text-zinc-100 focus:border-amber-500 focus:outline-none"
+                              />
+                              <span className="text-[11px] text-zinc-500">초</span>
+                            </div>
+                          </div>
+                          <Slider
+                            min={0.05}
+                            max={3}
+                            step={0.05}
+                            value={[selectedTextClip.transitionDuration ?? DEFAULT_TRANSITION_DURATION]}
+                            onValueChange={(raw) => {
+                              const val = Array.isArray(raw) ? raw[0] : raw
+                              setTextClips((prev) =>
+                                prev.map((t) =>
+                                  t.id === selectedTextClip.id
+                                    ? { ...t, transitionDuration: val }
+                                    : t,
+                                ),
+                              )
+                            }}
+                          />
+                        </div>
+
+                        {/* 9-grid Start & End Positions inside Safe Zone */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <Label className="text-[11px] text-zinc-400">
+                              트랜지션 이동 위치
+                            </Label>
+                            {!selectedTextClip.transitionStartPos &&
+                            !selectedTextClip.transitionEndPos ? (
+                              <span className="text-[10px] text-emerald-400">
+                                현재 위치 유지 중
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setTextClips((prev) =>
+                                    prev.map((t) =>
+                                      t.id === selectedTextClip.id
+                                        ? {
+                                            ...t,
+                                            transitionStartPos: undefined,
+                                            transitionEndPos: undefined,
+                                          }
+                                        : t,
+                                    ),
+                                  )
+                                }
+                                className="text-[10px] text-sky-400 hover:text-sky-300 underline"
+                              >
+                                현재 위치 유지
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="space-y-1">
+                              <Label className="text-[11px] text-zinc-400">
+                                시작 위치 (세이프존)
+                              </Label>
+                              <div className="grid grid-cols-3 gap-1">
+                                {NINE_GRID_POSITIONS.map((pos) => {
+                                  const active =
+                                    selectedTextClip.transitionStartPos ===
+                                    pos.id
+                                  return (
+                                    <Button
+                                      key={`start-${pos.id}`}
+                                      type="button"
+                                      size="xs"
+                                      variant={active ? 'default' : 'outline'}
+                                      className={`h-6 px-0 text-[10px] ${
+                                        active
+                                          ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                                          : 'border-zinc-700 text-zinc-300'
+                                      }`}
+                                      onClick={() =>
+                                        setTextClips((prev) =>
+                                          prev.map((t) =>
+                                            t.id === selectedTextClip.id
+                                              ? {
+                                                  ...t,
+                                                  transitionStartPos: pos.id,
+                                                }
+                                              : t,
+                                          ),
+                                        )
+                                      }
+                                    >
+                                      {pos.label}
+                                    </Button>
+                                  )
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="space-y-1">
+                              <Label className="text-[11px] text-zinc-400">
+                                마지막 위치 (세이프존)
+                              </Label>
+                              <div className="grid grid-cols-3 gap-1">
+                                {NINE_GRID_POSITIONS.map((pos) => {
+                                  const active =
+                                    selectedTextClip.transitionEndPos === pos.id
+                                  return (
+                                    <Button
+                                      key={`end-${pos.id}`}
+                                      type="button"
+                                      size="xs"
+                                      variant={active ? 'default' : 'outline'}
+                                      className={`h-6 px-0 text-[10px] ${
+                                        active
+                                          ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                                          : 'border-zinc-700 text-zinc-300'
+                                      }`}
+                                      onClick={() =>
+                                        setTextClips((prev) =>
+                                          prev.map((t) =>
+                                            t.id === selectedTextClip.id
+                                              ? {
+                                                  ...t,
+                                                  transitionEndPos: pos.id,
+                                                }
+                                              : t,
+                                          ),
+                                        )
+                                      }
+                                    >
+                                      {pos.label}
+                                    </Button>
+                                  )
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* End Behavior: Stay vs Fade-out */}
+                        <div className="flex items-center justify-between gap-2">
+                          <Label className="text-[11px] text-zinc-300">
+                            트랜지션 종료 후
+                          </Label>
+                          <div className="grid grid-cols-2 gap-1">
+                            {(
+                              [
+                                { key: 'stay', label: '그대로 유지' },
+                                { key: 'fade-out', label: '페이드아웃' },
+                              ] as const
+                            ).map((opt) => {
+                              const active =
+                                (selectedTextClip.transitionEndBehavior ?? 'stay') ===
+                                opt.key
+                              return (
+                                <Button
+                                  key={opt.key}
+                                  type="button"
+                                  size="xs"
+                                  variant={active ? 'default' : 'outline'}
+                                  className={`h-6 px-2 text-[11px] ${
+                                    active
+                                      ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                                      : 'border-zinc-700 text-zinc-300'
+                                  }`}
+                                  onClick={() =>
+                                    setTextClips((prev) =>
+                                      prev.map((t) =>
+                                        t.id === selectedTextClip.id
+                                          ? { ...t, transitionEndBehavior: opt.key }
+                                          : t,
+                                      ),
+                                    )
+                                  }
+                                >
+                                  {opt.label}
+                                </Button>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                )
+              })()}
             </div>
           )}
 
@@ -5089,6 +5601,14 @@ function Editor() {
         onAddText={handleAddText}
         onAddDynamicText={handleAddDynamicText}
         onAddTimerText={handleAddTimerText}
+        onAddCounterText={handleAddCounterText}
+        onUpdateCounterBoundaries={(id, nextBoundaries) =>
+          setTextClips((prev) =>
+            prev.map((t) =>
+              t.id === id ? { ...t, counterBoundaries: nextBoundaries } : t,
+            ),
+          )
+        }
         onDeleteSelected={handleDeleteSelected}
         onBeginDrag={pushHistory}
         onMoveVideoClip={(id, nextStart) =>

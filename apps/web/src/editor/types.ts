@@ -75,7 +75,25 @@ export type TextTransitionType =
   | 'slam'
   | 'wipe'
   | 'tracking'
-  | 'blur-in'
+  | 'tilt'
+  | 'typewriter'
+  | 'split-letters'
+  | 'gradient-sweep'
+  | 'blur-reveal'
+  | 'word-rotator'
+  | 'flip-3d'
+  | 'wave'
+  | 'marker-highlight'
+  | 'underline-draw'
+  | 'number-counter'
+
+export type CounterStepEffectType =
+  | 'none'
+  | 'pop'
+  | 'slam'
+  | 'slide-up'
+  | 'flip-3d'
+  | 'blur-reveal'
   | 'tilt'
 
 export interface TextClip {
@@ -97,11 +115,17 @@ export interface TextClip {
   align: 'left' | 'center' | 'right'
   isDynamic?: boolean
   isTimer?: boolean
+  isCounter?: boolean
+  counterStart?: number
+  counterEnd?: number
+  counterBoundaries?: number[] // normalized (0..1) ascending split points (length = stepCount - 1)
+  counterStepEffect?: CounterStepEffectType
   transition?: TextTransitionType
   transitionDuration?: number // seconds, default 2
   transitionStartPos?: NineGridPosition
   transitionEndPos?: NineGridPosition
   transitionEndBehavior?: 'stay' | 'fade-out'
+  transitionAccentColor?: string
 }
 
 export interface MusicClip {

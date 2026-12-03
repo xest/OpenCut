@@ -601,3 +601,149 @@ export function stepTimelineZoom(current: number, direction: 1 | -1): number {
   }
   return MIN_TIMELINE_ZOOM
 }
+
+export const MAX_COUNTER_STEPS = 100
+
+export function getCounterStepValues(start: number, end: number): number[] {
+  const s = Number.isFinite(start) ? Math.round(start) : 1
+  const e = Number.isFinite(end) ? Math.round(end) : s
+  const step = e >= s ? 1 : -1
+  const count = Math.min(MAX_COUNTER_STEPS, Math.abs(e - s) + 1)
+  return Array.from({ length: count }, (_, i) => s + i * step)
+}
+
+export function getCounterBoundaries(
+  start: number,
+  end: number,
+  rawBoundaries?: number[],
+): number[] {
+  const n = getCounterStepValues(start, end).length
+  if (n <= 1) return []
+  const expectedLen = n - 1
+  if (
+    Array.isArray(rawBoundaries) &&
+    rawBoundaries.length === expectedLen &&
+    rawBoundaries.every((v) => Number.isFinite(v))
+  ) {
+    const minGap = Math.min(0.005, 0.5 / n)
+    const out: number[] = []
+    let prev = 0
+    for (let i = 0; i < expectedLen; i++) {
+      const remaining = expectedLen - 1 - i
+      const minVal = prev + minGap
+      const maxVal = 1 - (remaining + 1) * minGap
+      const clamped = Math.max(minVal, Math.min(maxVal, rawBoundaries[i]))
+      out.push(clamped)
+      prev = clamped
+    }
+    return out
+  }
+  return Array.from({ length: expectedLen }, (_, i) => (i + 1) / n)
+}
+
+export function moveCounterBoundary(
+  boundaries: number[],
+  index: number,
+  nextNorm: number,
+  minGap = 0.01,
+): number[] {
+  if (index < 0 || index >= boundaries.length || !Number.isFinite(nextNorm)) {
+    return boundaries
+  }
+  const safeGap = Math.min(minGap, 0.45 / Math.max(1, boundaries.length + 1))
+  const prev = index === 0 ? 0 : boundaries[index - 1]
+  const next = index === boundaries.length - 1 ? 1 : boundaries[index + 1]
+  const clamped = Math.max(prev + safeGap, Math.min(next - safeGap, nextNorm))
+  return boundaries.map((b, i) => (i === index ? clamped : b))
+}
+
+export function setCounterBoundaryAndRedistributeRest(
+  boundaries: number[],
+  index: number,
+  nextNorm: number,
+  minGap = 0.01,
+): number[] {
+  if (index < 0 || index >= boundaries.length || !Number.isFinite(nextNorm)) {
+    return boundaries
+  }
+  const safeGap = Math.min(minGap, 0.45 / Math.max(1, boundaries.length + 1))
+  const remaining = boundaries.length - 1 - index
+  const prev = index === 0 ? 0 : boundaries[index - 1]
+  const clamped = Math.max(
+    prev + safeGap,
+    Math.min(1 - (remaining + 1) * safeGap, nextNorm),
+  )
+  const out = [...boundaries]
+  out[index] = clamped
+  for (let j = index + 1; j < boundaries.length; j++) {
+    out[j] = clamped + ((1 - clamped) * (j - index)) / (remaining + 1)
+  }
+  return out
+}
+
+export function resolveCounterStateAtTime(
+  clip: Pick<
+    TextClip,
+    | 'timelineStart'
+    | 'duration'
+    | 'counterStart'
+    | 'counterEnd'
+    | 'counterBoundaries'
+  >,
+  currentTime: number,
+): {
+  value: number
+  prevValue: number | null
+  stepIndex: number
+  stepCount: number
+  stepElapsedSec: number
+  stepDurationSec: number
+  boundaries: number[]
+  values: number[]
+} {
+  const start = clip.counterStart ?? 1
+  const end = clip.counterEnd ?? 5
+  const values = getCounterStepValues(start, end)
+  const boundaries = getCounterBoundaries(start, end, clip.counterBoundaries)
+  const dur = Math.max(0.05, clip.duration)
+  const elapsed = Math.max(0, currentTime - clip.timelineStart)
+  const norm = Math.min(0.999999, elapsed / dur)
+
+  let stepIndex = values.length - 1
+  for (let i = 0; i < boundaries.length; i++) {
+    if (norm < boundaries[i]) {
+      stepIndex = i
+      break
+    }
+  }
+
+  const startB = stepIndex === 0 ? 0 : boundaries[stepIndex - 1]
+  const endB = stepIndex === values.length - 1 ? 1 : boundaries[stepIndex]
+  const stepStartSec = startB * dur
+  const stepDurationSec = Math.max(0.01, (endB - startB) * dur)
+  const stepElapsedSec = Math.max(0, elapsed - stepStartSec)
+
+  return {
+    value: values[stepIndex] ?? start,
+    prevValue: stepIndex > 0 ? values[stepIndex - 1] : null,
+    stepIndex,
+    stepCount: values.length,
+    stepElapsedSec,
+    stepDurationSec,
+    boundaries,
+    values,
+  }
+}
+
+export function formatCounterDisplayText(template: string, value: number): string {
+  if (template.includes('{n}')) {
+    return template.replace(/\{n\}/g, String(value))
+  }
+  if (/\d+/.test(template)) {
+    return template.replace(/\d+/, String(value))
+  }
+  if (!template.trim()) {
+    return String(value)
+  }
+  return `${template} ${value}`
+}
