@@ -3,6 +3,7 @@ import {
   resolveCounterStateAtTime,
 } from './timelineOps'
 import {
+  DEFAULT_OUT_OF_FOCUS,
   DEFAULT_TRANSITION_DURATION,
   type AspectRatio,
   type NineGridPosition,
@@ -10,6 +11,7 @@ import {
   type TextTransitionType,
   type ThumbnailOptions,
   type VideoClip,
+  type VideoOutOfFocus,
 } from './types'
 
 export type VideoDrawableSource =
@@ -240,6 +242,8 @@ export function computeTextTransitionState(params: {
   transition: Exclude<TextTransitionType, 'none'>
   transitionDuration?: number
   transitionEndBehavior?: 'stay' | 'fade-out'
+  fadeOutStart?: number
+  fadeOutDuration?: number
   elapsed: number
 }): TextTransitionState {
   const normalized =
@@ -253,21 +257,29 @@ export function computeTextTransitionState(params: {
   const elapsed = Math.max(0, params.elapsed)
   const progress = Math.min(1, elapsed / dur)
   const isFadeOut = params.transitionEndBehavior === 'fade-out'
-  const revealEnd = isFadeOut ? 0.65 : 1.0
+  const fadeStart = Math.max(0, params.fadeOutStart ?? 0)
+  const fadeDur = Math.max(0.05, params.fadeOutDuration ?? dur)
+  const fadeEnd = fadeStart + fadeDur
+  const fadeProgress = isFadeOut
+    ? elapsed <= fadeStart
+      ? 0
+      : Math.min(1, (elapsed - fadeStart) / fadeDur)
+    : 0
+  const earlyFadeOverlap = isFadeOut && fadeStart < dur * 0.65
+  const revealEnd = earlyFadeOverlap ? 0.65 : 1.0
   const revealProgress = Math.min(1, progress / revealEnd)
 
-  // 'stay' uses cubic ease-out to settle cleanly; 'fade-out' uses quadratic ease-out so motion remains active until fade completes
-  const eased = isFadeOut
+  // 'stay' uses cubic ease-out to settle cleanly; early-fading transitions use quadratic ease-out so motion remains active until fade completes
+  const eased = earlyFadeOverlap
     ? 1 - Math.pow(1 - progress, 2)
     : 1 - Math.pow(1 - progress, 3)
 
   let alpha = 1
   if (isFadeOut) {
-    if (elapsed >= dur) {
+    if (elapsed >= fadeEnd) {
       alpha = 0
-    } else {
-      const smoothFade = progress * progress * (3 - 2 * progress)
-      alpha = 1 - smoothFade
+    } else if (elapsed > fadeStart) {
+      alpha = 1 - fadeProgress * fadeProgress * (3 - 2 * fadeProgress)
     }
   }
 
@@ -315,13 +327,14 @@ export function computeTextTransitionState(params: {
       break
     }
     case 'tracking':
-      letterSpacingFactor = isFadeOut
-        ? 0.45 * (progress * progress)
-        : 0.55 * (1 - eased)
+      letterSpacingFactor = earlyFadeOverlap
+        ? 0.45 * (fadeProgress * fadeProgress)
+        : 0.55 * (1 - eased) +
+          (isFadeOut ? 0.45 * (fadeProgress * fadeProgress) : 0)
       break
     case 'blur-reveal':
-      if (isFadeOut && progress > 0.65) {
-        const bp = (progress - 0.65) / 0.35
+      if (isFadeOut && fadeProgress > 0.65) {
+        const bp = (fadeProgress - 0.65) / 0.35
         blurFactor = 0.28 * bp * bp
       }
       break
@@ -400,6 +413,8 @@ export function drawTextClip(
           transition,
           transitionDuration: clip.transitionDuration,
           transitionEndBehavior: clip.transitionEndBehavior,
+          fadeOutStart: clip.fadeOutStart,
+          fadeOutDuration: clip.fadeOutDuration,
           elapsed: Math.max(0, currentTime - clip.timelineStart),
         })
       : null
@@ -1141,7 +1156,9 @@ export function drawTextClip(
 
   // Gradient Sweep highlight pass across rendered glyph fills
   if (transition === 'gradient-sweep' && tState && tState.progress < 0.999) {
-    const sweepEnd = tState.isFadeOut ? 0.75 : 1.0
+    const transDur = clip.transitionDuration ?? DEFAULT_TRANSITION_DURATION
+    const sweepEnd =
+      tState.isFadeOut && (clip.fadeOutStart ?? 0) < transDur * 0.65 ? 0.75 : 1.0
     const sp = clamp01(tState.progress / sweepEnd)
     if (sp > 0.001 && sp < 0.999 && maxLineWidth > 0) {
       const pad = Math.max(fontSize * 0.4, clip.strokeWidth * unitScale * 2 + 8)
@@ -1215,27 +1232,266 @@ export function drawTextClip(
 
 let maskScratchCanvas: HTMLCanvasElement | null = null
 let maskAlphaCanvas: HTMLCanvasElement | null = null
+let oofSrcCanvas: HTMLCanvasElement | null = null
+let oofPadCanvas: HTMLCanvasElement | null = null
+let oofBlurCanvas: HTMLCanvasElement | null = null
+let oofMaskCanvas: HTMLCanvasElement | null = null
+
+function ensureSizedCanvas(
+  existing: HTMLCanvasElement | null,
+  w: number,
+  h: number,
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null
+  const canvas = existing ?? document.createElement('canvas')
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w
+    canvas.height = h
+  }
+  return canvas
+}
 
 function getScratchCanvas(
   kind: 'patch' | 'alpha',
   w: number,
   h: number,
 ): HTMLCanvasElement | null {
-  if (typeof document === 'undefined') return null
   if (kind === 'patch') {
-    if (!maskScratchCanvas) maskScratchCanvas = document.createElement('canvas')
-    if (maskScratchCanvas.width !== w || maskScratchCanvas.height !== h) {
-      maskScratchCanvas.width = w
-      maskScratchCanvas.height = h
-    }
+    maskScratchCanvas = ensureSizedCanvas(maskScratchCanvas, w, h)
     return maskScratchCanvas
   }
-  if (!maskAlphaCanvas) maskAlphaCanvas = document.createElement('canvas')
-  if (maskAlphaCanvas.width !== w || maskAlphaCanvas.height !== h) {
-    maskAlphaCanvas.width = w
-    maskAlphaCanvas.height = h
-  }
+  maskAlphaCanvas = ensureSizedCanvas(maskAlphaCanvas, w, h)
   return maskAlphaCanvas
+}
+
+function clampFinite(
+  v: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback
+  return Math.max(min, Math.min(max, v))
+}
+
+export function normalizeOutOfFocus(
+  oof?: Partial<VideoOutOfFocus> | null,
+): VideoOutOfFocus {
+  return {
+    enabled: Boolean(oof?.enabled),
+    shape: oof?.shape === 'linear' ? 'linear' : 'radial',
+    centerX: clampFinite(oof?.centerX, DEFAULT_OUT_OF_FOCUS.centerX, 0, 1),
+    centerY: clampFinite(oof?.centerY, DEFAULT_OUT_OF_FOCUS.centerY, 0, 1),
+    radiusX: clampFinite(oof?.radiusX, DEFAULT_OUT_OF_FOCUS.radiusX, 0.05, 0.85),
+    radiusY: clampFinite(oof?.radiusY, DEFAULT_OUT_OF_FOCUS.radiusY, 0.05, 0.85),
+    feather: clampFinite(oof?.feather, DEFAULT_OUT_OF_FOCUS.feather, 0.05, 0.6),
+    rotationDeg: clampFinite(
+      oof?.rotationDeg,
+      DEFAULT_OUT_OF_FOCUS.rotationDeg,
+      -90,
+      90,
+    ),
+    blurPx: clampFinite(oof?.blurPx, DEFAULT_OUT_OF_FOCUS.blurPx, 0, 64),
+    vignette: clampFinite(oof?.vignette, DEFAULT_OUT_OF_FOCUS.vignette, 0, 0.6),
+  }
+}
+
+function renderEdgeSafeBlurredFrame(
+  videoElement: VideoDrawableSource,
+  clip: VideoClip,
+  width: number,
+  height: number,
+  blurRadius: number,
+): { canvas: HTMLCanvasElement; sw: number; sh: number } | null {
+  const ds = blurRadius >= 6 ? 0.5 : 1
+  const sw = Math.max(1, Math.round(width * ds))
+  const sh = Math.max(1, Math.round(height * ds))
+  const sr = blurRadius * ds
+  const pad = Math.min(64, Math.ceil(sr * 1.6) + 4)
+
+  oofSrcCanvas = ensureSizedCanvas(oofSrcCanvas, sw, sh)
+  oofPadCanvas = ensureSizedCanvas(oofPadCanvas, sw + pad * 2, sh + pad * 2)
+  oofBlurCanvas = ensureSizedCanvas(oofBlurCanvas, sw, sh)
+  if (!oofSrcCanvas || !oofPadCanvas || !oofBlurCanvas) return null
+
+  const sCtx = oofSrcCanvas.getContext('2d')
+  const pCtx = oofPadCanvas.getContext('2d')
+  const bCtx = oofBlurCanvas.getContext('2d')
+  if (!sCtx || !pCtx || !bCtx) return null
+
+  sCtx.save()
+  sCtx.setTransform(1, 0, 0, 1, 0, 0)
+  sCtx.globalCompositeOperation = 'source-over'
+  sCtx.filter = 'none'
+  sCtx.fillStyle = '#000000'
+  sCtx.fillRect(0, 0, sw, sh)
+  drawVideoFrame(sCtx, sw, sh, videoElement, clip)
+  sCtx.restore()
+
+  // CLAMP_TO_EDGE padding prevents dark vignetting around the frame border when blurring
+  pCtx.save()
+  pCtx.setTransform(1, 0, 0, 1, 0, 0)
+  pCtx.globalCompositeOperation = 'source-over'
+  pCtx.filter = 'none'
+  pCtx.clearRect(0, 0, sw + pad * 2, sh + pad * 2)
+  pCtx.drawImage(oofSrcCanvas, pad, pad)
+  pCtx.drawImage(oofSrcCanvas, 0, 0, sw, 1, pad, 0, sw, pad)
+  pCtx.drawImage(oofSrcCanvas, 0, sh - 1, sw, 1, pad, pad + sh, sw, pad)
+  pCtx.drawImage(oofSrcCanvas, 0, 0, 1, sh, 0, pad, pad, sh)
+  pCtx.drawImage(oofSrcCanvas, sw - 1, 0, 1, sh, pad + sw, pad, pad, sh)
+  pCtx.drawImage(oofSrcCanvas, 0, 0, 1, 1, 0, 0, pad, pad)
+  pCtx.drawImage(oofSrcCanvas, sw - 1, 0, 1, 1, pad + sw, 0, pad, pad)
+  pCtx.drawImage(oofSrcCanvas, 0, sh - 1, 1, 1, 0, pad + sh, pad, pad)
+  pCtx.drawImage(oofSrcCanvas, sw - 1, sh - 1, 1, 1, pad + sw, pad + sh, pad, pad)
+  pCtx.restore()
+
+  bCtx.save()
+  bCtx.setTransform(1, 0, 0, 1, 0, 0)
+  bCtx.globalCompositeOperation = 'source-over'
+  bCtx.clearRect(0, 0, sw, sh)
+  if (sr > 0.05) bCtx.filter = `blur(${sr.toFixed(2)}px)`
+  bCtx.drawImage(oofPadCanvas, -pad, -pad)
+  bCtx.restore()
+
+  return { canvas: oofBlurCanvas, sw, sh }
+}
+
+/**
+ * Renders Stage-1 optical depth-of-field / out-of-focus blur (radial or linear tilt-shift)
+ * around a sharp focal region, with optional subtle corner vignetting.
+ */
+export function drawVideoOutOfFocus(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  videoElement: VideoDrawableSource | null,
+  clip: VideoClip,
+) {
+  if (!videoElement || !clip.outOfFocus?.enabled) return
+  const oof = normalizeOutOfFocus(clip.outOfFocus)
+  const unitScale = Math.min(width, height) / 1080
+  const fullBlur = oof.blurPx * unitScale
+
+  const drawMaskedBlurTier = (
+    blurR: number,
+    tierStart: number,
+    tierEnd: number,
+  ) => {
+    const blurred = renderEdgeSafeBlurredFrame(
+      videoElement,
+      clip,
+      width,
+      height,
+      blurR,
+    )
+    if (!blurred) return
+    const { canvas: blurCanvas, sw, sh } = blurred
+    oofMaskCanvas = ensureSizedCanvas(oofMaskCanvas, sw, sh)
+    if (!oofMaskCanvas) return
+    const mCtx = oofMaskCanvas.getContext('2d')
+    const bCtx = blurCanvas.getContext('2d')
+    if (!mCtx || !bCtx) return
+
+    mCtx.save()
+    mCtx.setTransform(1, 0, 0, 1, 0, 0)
+    mCtx.globalCompositeOperation = 'source-over'
+    mCtx.filter = 'none'
+    mCtx.clearRect(0, 0, sw, sh)
+
+    const rad = (oof.rotationDeg * Math.PI) / 180
+    if (oof.shape === 'radial') {
+      const rx = Math.max(4, oof.radiusX * sw)
+      const ry = Math.max(4, oof.radiusY * sh)
+      const outerMult = 1 + oof.feather * 2.5
+      const r0 = Math.max(
+        0.01,
+        tierStart === 0 ? 0.85 : 1 + (outerMult - 1) * tierStart,
+      )
+      const r1 = Math.max(r0 + 0.05, 1 + (outerMult - 1) * tierEnd)
+
+      mCtx.translate(oof.centerX * sw, oof.centerY * sh)
+      mCtx.rotate(rad)
+      mCtx.scale(rx, ry)
+
+      const grad = mCtx.createRadialGradient(0, 0, r0, 0, 0, r1)
+      grad.addColorStop(0, 'rgba(255, 255, 255, 0)')
+      grad.addColorStop(0.35, 'rgba(255, 255, 255, 0.26)')
+      grad.addColorStop(0.7, 'rgba(255, 255, 255, 0.76)')
+      grad.addColorStop(1, 'rgba(255, 255, 255, 1)')
+
+      const extent = Math.ceil((sw + sh) / Math.max(4, Math.min(rx, ry))) + 4
+      mCtx.fillStyle = grad
+      mCtx.fillRect(-extent, -extent, extent * 2, extent * 2)
+    } else {
+      const bandHalf = Math.max(4, oof.radiusY * sh)
+      const featherPx = Math.max(4, oof.feather * sh)
+      const innerH = Math.max(
+        1,
+        tierStart === 0 ? bandHalf * 0.85 : bandHalf + featherPx * tierStart,
+      )
+      const outerH = Math.max(innerH + 2, bandHalf + featherPx * tierEnd)
+
+      mCtx.translate(oof.centerX * sw, oof.centerY * sh)
+      mCtx.rotate(rad)
+
+      const span = Math.max(
+        0.01,
+        Math.min(0.49, 0.5 - (innerH / outerH) * 0.5),
+      )
+      const grad = mCtx.createLinearGradient(0, -outerH, 0, outerH)
+      grad.addColorStop(0, 'rgba(255, 255, 255, 1)')
+      grad.addColorStop(span * 0.3, 'rgba(255, 255, 255, 0.76)')
+      grad.addColorStop(span * 0.65, 'rgba(255, 255, 255, 0.26)')
+      grad.addColorStop(span, 'rgba(255, 255, 255, 0)')
+      grad.addColorStop(1 - span, 'rgba(255, 255, 255, 0)')
+      grad.addColorStop(1 - span * 0.65, 'rgba(255, 255, 255, 0.26)')
+      grad.addColorStop(1 - span * 0.3, 'rgba(255, 255, 255, 0.76)')
+      grad.addColorStop(1, 'rgba(255, 255, 255, 1)')
+
+      const diag = Math.ceil(Math.hypot(sw, sh)) + 4
+      mCtx.fillStyle = grad
+      mCtx.fillRect(-diag, -diag, diag * 2, diag * 2)
+    }
+    mCtx.restore()
+
+    bCtx.save()
+    bCtx.setTransform(1, 0, 0, 1, 0, 0)
+    bCtx.filter = 'none'
+    bCtx.globalCompositeOperation = 'destination-in'
+    bCtx.drawImage(oofMaskCanvas, 0, 0)
+    bCtx.restore()
+
+    ctx.save()
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(blurCanvas, 0, 0, sw, sh, 0, 0, width, height)
+    ctx.restore()
+  }
+
+  if (fullBlur >= 4) {
+    drawMaskedBlurTier(fullBlur * 0.42, 0, 0.65)
+    drawMaskedBlurTier(fullBlur, 0.22, 1.0)
+  } else if (fullBlur > 0.2) {
+    drawMaskedBlurTier(fullBlur, 0, 1.0)
+  }
+
+  if (oof.vignette > 0.001) {
+    ctx.save()
+    const vx = (oof.centerX * 0.5 + 0.25) * width
+    const vy = (oof.centerY * 0.5 + 0.25) * height
+    const vInner = Math.min(width, height) * 0.35
+    const vOuter = Math.max(vInner + 10, Math.hypot(width, height) * 0.62)
+    const vGrad = ctx.createRadialGradient(vx, vy, vInner, vx, vy, vOuter)
+    vGrad.addColorStop(0, 'rgba(0, 0, 0, 0)')
+    vGrad.addColorStop(
+      0.55,
+      `rgba(0, 0, 0, ${(oof.vignette * 0.25).toFixed(4)})`,
+    )
+    vGrad.addColorStop(1, `rgba(0, 0, 0, ${oof.vignette.toFixed(4)})`)
+    ctx.fillStyle = vGrad
+    ctx.fillRect(0, 0, width, height)
+    ctx.restore()
+  }
 }
 
 /**
@@ -1259,6 +1515,61 @@ export function drawVideoMasks(
     const feather = Math.max(0, (mask.featherPx ?? 14) * unitScale)
     const blurRadius =
       mask.mode === 'blur' ? Math.max(2, (mask.blurPx ?? 24) * unitScale) : 0
+
+    if (mask.mode === 'blur' && mask.invert) {
+      if (!videoElement) continue
+      const blurred = renderEdgeSafeBlurredFrame(
+        videoElement,
+        clip,
+        width,
+        height,
+        blurRadius,
+      )
+      if (!blurred) continue
+      const patchCanvas = getScratchCanvas('patch', width, height)
+      const alphaCanvas = getScratchCanvas('alpha', width, height)
+      if (!patchCanvas || !alphaCanvas) continue
+      const pCtx = patchCanvas.getContext('2d')
+      const aCtx = alphaCanvas.getContext('2d')
+      if (!pCtx || !aCtx) continue
+
+      aCtx.save()
+      aCtx.clearRect(0, 0, width, height)
+      aCtx.fillStyle = '#ffffff'
+      aCtx.fillRect(0, 0, width, height)
+      aCtx.globalCompositeOperation = 'destination-out'
+      if (feather > 0) aCtx.filter = `blur(${feather}px)`
+      aCtx.beginPath()
+      aCtx.moveTo(mask.points[0].x * width, mask.points[0].y * height)
+      for (let i = 1; i < mask.points.length; i++) {
+        aCtx.lineTo(mask.points[i].x * width, mask.points[i].y * height)
+      }
+      aCtx.closePath()
+      aCtx.fill()
+      aCtx.restore()
+
+      pCtx.save()
+      pCtx.clearRect(0, 0, width, height)
+      pCtx.imageSmoothingEnabled = true
+      pCtx.imageSmoothingQuality = 'high'
+      pCtx.drawImage(
+        blurred.canvas,
+        0,
+        0,
+        blurred.sw,
+        blurred.sh,
+        0,
+        0,
+        width,
+        height,
+      )
+      pCtx.globalCompositeOperation = 'destination-in'
+      pCtx.drawImage(alphaCanvas, 0, 0)
+      pCtx.restore()
+
+      ctx.drawImage(patchCanvas, 0, 0)
+      continue
+    }
 
     let minX = width
     let minY = height
@@ -1382,6 +1693,7 @@ export function renderFrame(params: RenderFrameParams) {
 
   if (videoElement && videoClip) {
     drawVideoFrame(ctx, width, height, videoElement, videoClip)
+    drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
     drawVideoMasks(ctx, width, height, videoElement, videoClip, cleanPlates)
   }
 
@@ -1622,6 +1934,7 @@ export function renderThumbnailFrame(params: {
     if (options.grayscaleEnabled) {
       if (options.spotColorEnabled && options.spotColorHex) {
         drawVideoFrame(ctx, width, height, videoElement, videoClip)
+        drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
         applySelectiveColorSplash(
           ctx,
           width,
@@ -1633,10 +1946,12 @@ export function renderThumbnailFrame(params: {
         ctx.save()
         ctx.filter = 'grayscale(100%)'
         drawVideoFrame(ctx, width, height, videoElement, videoClip)
+        drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
         ctx.restore()
       }
     } else {
       drawVideoFrame(ctx, width, height, videoElement, videoClip)
+      drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
     }
   }
 

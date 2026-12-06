@@ -58,6 +58,7 @@ import { exportFhdMp4 } from '#/editor/exporter'
 import {
   clearAutosaveProject,
   computeRelativePath,
+  formatDefaultProjectName,
   loadLastWorkspaceStartIn,
   parseProjectJson,
   resolveAssetsFromDirectory,
@@ -72,7 +73,11 @@ import {
   serializeProject,
   type ProjectFileV1,
 } from '#/editor/projectStorage'
-import { drawTextClip, drawVideoMasks } from '#/editor/render'
+import {
+  drawTextClip,
+  drawVideoMasks,
+  drawVideoOutOfFocus,
+} from '#/editor/render'
 import {
   clampTimelineZoom,
   extractRangeLinked,
@@ -96,6 +101,7 @@ import {
 import {
   CANVAS_PRESETS,
   DEFAULT_FPS,
+  DEFAULT_OUT_OF_FOCUS,
   DEFAULT_TRANSITION_DURATION,
   detectResolutionTag,
   type AspectRatio,
@@ -107,6 +113,7 @@ import {
   type TextClip,
   type VideoClip,
   type VideoMaskRegion,
+  type VideoOutOfFocus,
 } from '#/editor/types'
 import { useMusicPlayer } from '#/editor/useMusicPlayer'
 
@@ -194,8 +201,8 @@ function Editor() {
   const [audioDb, setAudioDb] = useState<[number, number]>([-60, -60])
   const [projectFileName, setProjectFileName] = useState<string | null>(null)
   const [welcomeOpen, setWelcomeOpen] = useState(false)
-  const [newProjectName, setNewProjectName] = useState(
-    () => `kremble-${new Date().toISOString().slice(0, 10)}`,
+  const [newProjectName, setNewProjectName] = useState(() =>
+    formatDefaultProjectName(),
   )
   const [workspaceDirHandle, setWorkspaceDirHandle] =
     useState<FileSystemDirectoryHandle | null>(null)
@@ -203,12 +210,29 @@ function Editor() {
   const [maskDrawMode, setMaskDrawMode] = useState<
     'clean-plate' | 'blur' | null
   >(null)
+  const [maskDrawTool, setMaskDrawTool] = useState<
+    'polygon' | 'lasso' | 'rect' | 'circle'
+  >('polygon')
+  const [maskCircleDiameterPx, setMaskCircleDiameterPx] = useState(140)
+  const [lastBlurFeatherPx, setLastBlurFeatherPx] = useState(14)
+  const [lastCleanPlateFeatherPx, setLastCleanPlateFeatherPx] = useState(14)
+  const [lastBlurPx, setLastBlurPx] = useState(24)
   const [pendingMaskPoints, setPendingMaskPoints] = useState<
     { x: number; y: number }[]
   >([])
+  const pendingMaskPointsRef = useRef<{ x: number; y: number }[]>([])
+  const [maskCursorPos, setMaskCursorPos] = useState<{
+    x: number
+    y: number
+  } | null>(null)
+  const [maskSnapToStart, setMaskSnapToStart] = useState(false)
+  const maskDrawingActiveRef = useRef(false)
+  const maskRectStartRef = useRef<{ x: number; y: number } | null>(null)
   const [pendingRefSourceTime, setPendingRefSourceTime] = useState<
     number | null
   >(null)
+  const [focusEditMode, setFocusEditMode] = useState(false)
+  const focusDraggingRef = useRef(false)
   const cleanPlatesRef = useRef<Map<string, HTMLCanvasElement>>(new Map())
   const projectFileHandleRef = useRef<FileSystemFileHandle | null>(null)
   const lastStartInRef = useRef<FileSystemHandle | null>(null)
@@ -352,6 +376,25 @@ function Editor() {
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [leftCollapsed, setLeftCollapsed] = useState(false)
   const [rightCollapsed, setRightCollapsed] = useState(false)
+  const [timelineCollapsed, setTimelineCollapsed] = useState(false)
+  const [leftPanelTab, setLeftPanelTab] = useState<'media' | 'project'>('media')
+  const handleGuideStepChange = useCallback((target: string) => {
+    if (
+      target === 'header-save' ||
+      target === 'aspect-ratio' ||
+      target === 'export-actions'
+    ) {
+      setLeftCollapsed(false)
+      setLeftPanelTab('project')
+    } else if (target === 'media-panel') {
+      setLeftCollapsed(false)
+      setLeftPanelTab('media')
+    } else if (target === 'inspector') {
+      setRightCollapsed(false)
+    } else if (target === 'timeline') {
+      setTimelineCollapsed(false)
+    }
+  }, [])
   const [pendingProject, setPendingProject] = useState<ProjectFileV1 | null>(
     null,
   )
@@ -385,6 +428,13 @@ function Editor() {
           pxPerSec: number
           leftCollapsed: boolean
           rightCollapsed: boolean
+          timelineCollapsed: boolean
+          leftPanelTab: 'media' | 'project'
+          maskDrawTool: 'polygon' | 'lasso' | 'rect' | 'circle'
+          maskCircleDiameterPx: number
+          lastBlurFeatherPx: number
+          lastCleanPlateFeatherPx: number
+          lastBlurPx: number
         }>
         if (parsed.aspectRatio === '16:9' || parsed.aspectRatio === '9:16') {
           setAspectRatio(parsed.aspectRatio)
@@ -408,6 +458,55 @@ function Editor() {
         if (typeof parsed.rightCollapsed === 'boolean') {
           setRightCollapsed(parsed.rightCollapsed)
         }
+        if (typeof parsed.timelineCollapsed === 'boolean') {
+          setTimelineCollapsed(parsed.timelineCollapsed)
+        }
+        if (
+          parsed.leftPanelTab === 'media' ||
+          parsed.leftPanelTab === 'project'
+        ) {
+          setLeftPanelTab(parsed.leftPanelTab)
+        }
+        if (
+          parsed.maskDrawTool === 'polygon' ||
+          parsed.maskDrawTool === 'lasso' ||
+          parsed.maskDrawTool === 'rect' ||
+          parsed.maskDrawTool === 'circle'
+        ) {
+          setMaskDrawTool(parsed.maskDrawTool)
+        }
+        if (
+          typeof parsed.maskCircleDiameterPx === 'number' &&
+          Number.isFinite(parsed.maskCircleDiameterPx) &&
+          parsed.maskCircleDiameterPx >= 20 &&
+          parsed.maskCircleDiameterPx <= 800
+        ) {
+          setMaskCircleDiameterPx(parsed.maskCircleDiameterPx)
+        }
+        if (
+          typeof parsed.lastBlurFeatherPx === 'number' &&
+          Number.isFinite(parsed.lastBlurFeatherPx) &&
+          parsed.lastBlurFeatherPx >= 0 &&
+          parsed.lastBlurFeatherPx <= 48
+        ) {
+          setLastBlurFeatherPx(parsed.lastBlurFeatherPx)
+        }
+        if (
+          typeof parsed.lastCleanPlateFeatherPx === 'number' &&
+          Number.isFinite(parsed.lastCleanPlateFeatherPx) &&
+          parsed.lastCleanPlateFeatherPx >= 0 &&
+          parsed.lastCleanPlateFeatherPx <= 48
+        ) {
+          setLastCleanPlateFeatherPx(parsed.lastCleanPlateFeatherPx)
+        }
+        if (
+          typeof parsed.lastBlurPx === 'number' &&
+          Number.isFinite(parsed.lastBlurPx) &&
+          parsed.lastBlurPx >= 4 &&
+          parsed.lastBlurPx <= 64
+        ) {
+          setLastBlurPx(parsed.lastBlurPx)
+        }
       }
     } catch {
       // Ignore malformed or unavailable localStorage
@@ -429,6 +528,13 @@ function Editor() {
           pxPerSec,
           leftCollapsed,
           rightCollapsed,
+          timelineCollapsed,
+          leftPanelTab,
+          maskDrawTool,
+          maskCircleDiameterPx,
+          lastBlurFeatherPx,
+          lastCleanPlateFeatherPx,
+          lastBlurPx,
         }),
       )
     } catch {
@@ -442,6 +548,13 @@ function Editor() {
     pxPerSec,
     leftCollapsed,
     rightCollapsed,
+    timelineCollapsed,
+    leftPanelTab,
+    maskDrawTool,
+    maskCircleDiameterPx,
+    lastBlurFeatherPx,
+    lastCleanPlateFeatherPx,
+    lastBlurPx,
   ])
 
   useEffect(() => {
@@ -781,10 +894,10 @@ function Editor() {
   )
 
   const handleStartNewProject = useCallback(async () => {
-    const rawName = newProjectName.trim() || `kremble-${new Date().toISOString().slice(0, 10)}`
-    const fileName = rawName.endsWith('.json')
-      ? rawName
-      : `${rawName}.json`
+    const baseName =
+      newProjectName.trim().replace(/\.json$/i, '').trim() ||
+      formatDefaultProjectName()
+    const fileName = `${baseName}.json`
 
     const win = window as Window & {
       showDirectoryPicker?: (opts?: {
@@ -841,7 +954,13 @@ function Editor() {
         if ((err as Error).name === 'AbortError') return
       }
     } else {
-      const res = await saveProjectWithHandle(emptyProject, null, true)
+      const res = await saveProjectWithHandle(
+        emptyProject,
+        null,
+        true,
+        undefined,
+        fileName,
+      )
       if (res.cancelled) return
       projectFileHandleRef.current = res.handle
       if (res.handle) {
@@ -1274,6 +1393,20 @@ function Editor() {
     if (
       activeVideoClip &&
       !videoTrackHidden &&
+      activeVideoClip.outOfFocus?.enabled
+    ) {
+      drawVideoOutOfFocus(
+        ctx,
+        previewW,
+        previewH,
+        videoElRef.current,
+        activeVideoClip,
+      )
+    }
+
+    if (
+      activeVideoClip &&
+      !videoTrackHidden &&
       activeVideoClip.masks &&
       activeVideoClip.masks.length > 0
     ) {
@@ -1671,6 +1804,35 @@ function Editor() {
     selection?.kind === 'text'
       ? textClips.find((t) => t.id === selection.id) ?? null
       : null
+
+  const updateSelectedOutOfFocus = useCallback(
+    (patch: Partial<VideoOutOfFocus>, withHistory = false) => {
+      if (!selectedVideoClip) return
+      if (withHistory) pushHistory()
+      setVideoClips((prev) =>
+        prev.map((c) =>
+          c.id === selectedVideoClip.id
+            ? {
+                ...c,
+                outOfFocus: {
+                  ...DEFAULT_OUT_OF_FOCUS,
+                  ...(c.outOfFocus ?? {}),
+                  ...patch,
+                },
+              }
+            : c,
+        ),
+      )
+    },
+    [selectedVideoClip, pushHistory],
+  )
+
+  useEffect(() => {
+    if (maskDrawMode || !selectedVideoClip?.outOfFocus?.enabled) {
+      setFocusEditMode(false)
+      focusDraggingRef.current = false
+    }
+  }, [maskDrawMode, selectedVideoClip?.outOfFocus?.enabled])
 
   const handleTrimLeft = useCallback(() => {
     if (selection?.kind === 'text') {
@@ -2247,6 +2409,104 @@ function Editor() {
     pushHistory,
   ])
 
+  const updatePendingMaskPoints = useCallback(
+    (
+      next:
+        | { x: number; y: number }[]
+        | ((prev: { x: number; y: number }[]) => { x: number; y: number }[]),
+    ) => {
+      const resolved =
+        typeof next === 'function' ? next(pendingMaskPointsRef.current) : next
+      pendingMaskPointsRef.current = resolved
+      setPendingMaskPoints(resolved)
+    },
+    [],
+  )
+
+  const resetMaskDraft = useCallback(() => {
+    pendingMaskPointsRef.current = []
+    setPendingMaskPoints([])
+    setMaskCursorPos(null)
+    setMaskSnapToStart(false)
+    maskDrawingActiveRef.current = false
+    maskRectStartRef.current = null
+  }, [])
+
+  const buildCircleMaskPoints = useCallback(
+    (cx: number, cy: number, diameterPx: number, ratio: AspectRatio) => {
+      const { width: vw, height: vh } = CANVAS_PRESETS[ratio]
+      const r = Math.max(10, diameterPx / 2)
+      const rx = r / vw
+      const ry = r / vh
+      const segments = 36
+      const pts: { x: number; y: number }[] = []
+      for (let i = 0; i < segments; i++) {
+        const theta = (i / segments) * Math.PI * 2
+        pts.push({
+          x: Math.max(0, Math.min(1, cx + rx * Math.cos(theta))),
+          y: Math.max(0, Math.min(1, cy + ry * Math.sin(theta))),
+        })
+      }
+      return pts
+    },
+    [],
+  )
+
+  const cancelMaskDrawing = useCallback(() => {
+    resetMaskDraft()
+    setMaskDrawMode(null)
+  }, [resetMaskDraft])
+
+  const commitMaskPoints = useCallback(
+    (points: { x: number; y: number }[]) => {
+      const targetClip = activeVideoClip ?? selectedVideoClip
+      if (!maskDrawMode || !targetClip || points.length < 3) return
+      const refTime =
+        pendingRefSourceTime ??
+        targetClip.sourceStart +
+          Math.max(0, playhead - targetClip.timelineStart)
+      const newMask: VideoMaskRegion = {
+        id: `mask-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        mode: maskDrawMode,
+        points,
+        refSourceTime: maskDrawMode === 'clean-plate' ? refTime : undefined,
+        featherPx:
+          maskDrawMode === 'blur'
+            ? lastBlurFeatherPx
+            : lastCleanPlateFeatherPx,
+        blurPx: maskDrawMode === 'blur' ? lastBlurPx : undefined,
+      }
+      pushHistory()
+      setVideoClips((prev) =>
+        prev.map((c) =>
+          c.id === targetClip.id
+            ? { ...c, masks: [...(c.masks ?? []), newMask] }
+            : c,
+        ),
+      )
+      if (maskDrawMode === 'clean-plate') {
+        ensureCleanPlate(targetClip.assetId, refTime, () => {
+          drawPreviewRef.current()
+        })
+      }
+      resetMaskDraft()
+      setMaskDrawMode(null)
+    },
+    [
+      maskDrawMode,
+      activeVideoClip,
+      selectedVideoClip,
+      pendingRefSourceTime,
+      playhead,
+      pushHistory,
+      ensureCleanPlate,
+      resetMaskDraft,
+      lastBlurFeatherPx,
+      lastCleanPlateFeatherPx,
+      lastBlurPx,
+    ],
+  )
+
   const togglePlay = useCallback(() => {
     if (isPlaying) {
       setIsPlaying(false)
@@ -2298,6 +2558,49 @@ function Editor() {
         return
       }
       const mod = e.ctrlKey || e.metaKey
+
+      if (maskDrawMode) {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          if (pendingMaskPoints.length > 0) {
+            resetMaskDraft()
+          } else {
+            cancelMaskDrawing()
+          }
+          return
+        }
+        if (e.key === 'Backspace' || e.key === 'Delete') {
+          e.preventDefault()
+          if (
+            maskDrawTool === 'polygon' &&
+            pendingMaskPointsRef.current.length > 0
+          ) {
+            updatePendingMaskPoints((prev) => prev.slice(0, -1))
+            setMaskSnapToStart(false)
+          }
+          return
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          if (pendingMaskPointsRef.current.length >= 3) {
+            commitMaskPoints(pendingMaskPointsRef.current)
+          }
+          return
+        }
+        if (maskDrawTool === 'circle' && (e.key === '[' || e.key === ']')) {
+          e.preventDefault()
+          setMaskCircleDiameterPx((d) =>
+            e.key === '[' ? Math.max(20, d - 20) : Math.min(800, d + 20),
+          )
+          return
+        }
+      }
+
+      if (!maskDrawMode && focusEditMode && e.key === 'Escape') {
+        e.preventDefault()
+        setFocusEditMode(false)
+        return
+      }
 
       if (e.code === 'Space') {
         e.preventDefault()
@@ -2443,6 +2746,14 @@ function Editor() {
     playhead,
     exportState.open,
     exportState.active,
+    maskDrawMode,
+    maskDrawTool,
+    pendingMaskPoints,
+    updatePendingMaskPoints,
+    resetMaskDraft,
+    cancelMaskDrawing,
+    commitMaskPoints,
+    focusEditMode,
   ])
 
   const handleExport = async (
@@ -2633,168 +2944,6 @@ function Editor() {
         }}
       />
 
-      {/* Top Header */}
-      <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-zinc-800 bg-zinc-900/90">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 font-semibold text-sm">
-            <Film className="w-4 h-4 text-sky-400" />
-            <span>KrembleCut</span>
-          </div>
-        </div>
-
-        {/* Aspect Ratio Switcher */}
-        <div
-          data-guide="aspect-ratio"
-          className="flex items-center gap-1.5 rounded-lg bg-zinc-950 p-1 border border-zinc-800"
-        >
-          <Button
-            type="button"
-            size="sm"
-            variant={aspectRatio === '16:9' ? 'default' : 'ghost'}
-            className={`h-7 px-2.5 text-xs ${
-              aspectRatio === '16:9'
-                ? 'bg-sky-500 hover:bg-sky-600 text-white'
-                : 'text-zinc-400 hover:text-zinc-100'
-            }`}
-            onClick={() => handleSwitchAspectRatio('16:9')}
-          >
-            <RectangleHorizontal className="w-3.5 h-3.5 mr-1.5" />
-            16:9
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant={aspectRatio === '9:16' ? 'default' : 'ghost'}
-            className={`h-7 px-2.5 text-xs ${
-              aspectRatio === '9:16'
-                ? 'bg-sky-500 hover:bg-sky-600 text-white'
-                : 'text-zinc-400 hover:text-zinc-100'
-            }`}
-            onClick={() => handleSwitchAspectRatio('9:16')}
-          >
-            <RectangleVertical className="w-3.5 h-3.5 mr-1.5" />
-            9:16
-          </Button>
-        </div>
-
-        {/* Actions: Project Save/SaveAs/Load, Safe Zone, Center Guide, Thumbnail, FHD Exports */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div data-guide="header-save" className="flex items-center gap-1.5">
-            {projectFileName && (
-              <span
-                className="rounded bg-zinc-800/90 border border-zinc-700/70 px-2 py-1 text-xs font-mono text-zinc-300 max-w-44 truncate"
-                title={projectFileName}
-              >
-                {projectFileName}
-              </span>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-8 text-xs border-zinc-700 text-zinc-200 hover:bg-zinc-800"
-              onClick={() => void handleSaveProject(false)}
-              title="저장 (최초 1회 위치 지정 후 같은 파일에 바로 덮어쓰기)"
-            >
-              <Save className="w-3.5 h-3.5 mr-1" />
-              저장
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-8 text-xs border-zinc-700 text-zinc-200 hover:bg-zinc-800"
-              onClick={() => void handleSaveProject(true)}
-              title="새 위치/파일 이름으로 저장"
-            >
-              다른 이름으로 저장
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-8 text-xs border-zinc-700 text-zinc-200 hover:bg-zinc-800"
-              onClick={() => void handleOpenProjectWithPicker()}
-              title="프로젝트 파일 불러오기"
-            >
-              <FolderOpen className="w-3.5 h-3.5 mr-1" />
-              불러오기
-            </Button>
-          </div>
-
-          <Button
-            type="button"
-            size="sm"
-            variant={showSafeZone ? 'default' : 'outline'}
-            className={`h-8 text-xs ${
-              showSafeZone
-                ? 'bg-sky-600 hover:bg-sky-700 text-white'
-                : 'border-zinc-700 text-zinc-300'
-            }`}
-            onClick={() => setShowSafeZone((s) => !s)}
-          >
-            <Shield className="w-3.5 h-3.5 mr-1" />
-            세이프존
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            variant={showCenterGuide ? 'default' : 'outline'}
-            className={`h-8 text-xs ${
-              showCenterGuide
-                ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                : 'border-zinc-700 text-zinc-300'
-            }`}
-            onClick={() => setShowCenterGuide((s) => !s)}
-            title="가로·세로 중앙 가이드선 켜기/끄기"
-          >
-            <Crosshair className="w-3.5 h-3.5 mr-1" />
-            중앙선
-          </Button>
-
-          <div data-guide="export-actions" className="flex items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={!activeVideoClip}
-              className="h-8 text-xs border-amber-500/50 text-amber-300 hover:bg-amber-950/40"
-              onClick={() => {
-                setIsPlaying(false)
-                setThumbnailOpen(true)
-              }}
-            >
-              <ImageIcon className="w-3.5 h-3.5 mr-1.5" />
-              현재 프레임 썸네일
-            </Button>
-
-            <Button
-              type="button"
-              size="sm"
-              disabled={videoClips.length === 0 || exportState.active}
-              className="h-8 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
-              onClick={() => void handleExport(aspectRatio)}
-              title={`현재 비율(${aspectRatio}) FHD MP4로 내보내기`}
-            >
-              <Download className="w-3.5 h-3.5 mr-1" />
-              FHD 내보내기
-            </Button>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-8 text-xs text-zinc-300 hover:text-white"
-            onClick={() => setGuideOpen(true)}
-            title="화면 구성 요소별 비주얼 가이드 보기"
-          >
-            <HelpCircle className="w-3.5 h-3.5 mr-1 text-sky-400" />
-            가이드
-          </Button>
-        </div>
-      </header>
-
       {/* Autosave Restore / Missing Media Relink Banner */}
       {(pendingProject || relinkNotice) && (
         <div className="px-4 py-2 bg-sky-950/50 border-b border-sky-800/60 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -2895,129 +3044,435 @@ function Editor() {
 
       {/* Main 3-Column Workspace */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Left: Media & Music Panel (collapsible) */}
+        {/* Left: Tabbed Media & Project Panel (collapsible) */}
         {leftCollapsed ? (
-          <aside className="w-9 shrink-0 border-r border-zinc-800 bg-zinc-900/40 flex flex-col items-center py-2.5 gap-3">
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost"
-              onClick={() => setLeftCollapsed(false)}
-              className="h-7 w-7 text-zinc-400 hover:text-zinc-100"
-              title="미디어 패널 펼치기"
-            >
-              <PanelLeftOpen className="w-4 h-4" />
-            </Button>
-            <button
-              type="button"
-              onClick={() => setLeftCollapsed(false)}
-              className="text-[11px] text-zinc-500 hover:text-zinc-300 tracking-wider [writing-mode:vertical-rl]"
-              title="미디어 패널 펼치기"
-            >
-              미디어
-            </button>
-          </aside>
-        ) : (
-          <aside
-            data-guide="media-panel"
-            className="w-64 shrink-0 border-r border-zinc-800 bg-zinc-900/40 flex flex-col overflow-hidden"
-          >
-            <div className="flex items-center justify-between px-3 py-2 border-b border-zinc-800/80 shrink-0">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                미디어
-              </span>
+          <aside className="w-10 shrink-0 border-r border-zinc-800 bg-zinc-900/50 flex flex-col items-center justify-between py-2.5">
+            <div className="flex flex-col items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setLeftCollapsed(false)}
+                className="h-7 w-7 flex items-center justify-center rounded hover:bg-zinc-800 text-sky-400"
+                title="KrembleCut — 왼쪽 패널 펼치기"
+              >
+                <Film className="w-4 h-4" />
+              </button>
               <Button
                 type="button"
                 size="icon-xs"
                 variant="ghost"
-                onClick={() => setLeftCollapsed(true)}
-                className="h-6 w-6 text-zinc-400 hover:text-zinc-100"
-                title="왼쪽 사이드로 최소화"
+                onClick={() => setLeftCollapsed(false)}
+                className="h-7 w-7 text-zinc-400 hover:text-zinc-100"
+                title="왼쪽 패널 펼치기"
               >
-                <PanelLeftClose className="w-3.5 h-3.5" />
+                <PanelLeftOpen className="w-4 h-4" />
+              </Button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLeftPanelTab('media')
+                  setLeftCollapsed(false)
+                }}
+                className={`py-1 px-1 rounded text-[11px] tracking-wider [writing-mode:vertical-rl] transition-colors ${
+                  leftPanelTab === 'media'
+                    ? 'text-sky-300 font-medium bg-sky-500/10'
+                    : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+                title="미디어 탭 열기"
+              >
+                미디어
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLeftPanelTab('project')
+                  setLeftCollapsed(false)
+                }}
+                className={`py-1 px-1 rounded text-[11px] tracking-wider [writing-mode:vertical-rl] transition-colors ${
+                  leftPanelTab === 'project'
+                    ? 'text-sky-300 font-medium bg-sky-500/10'
+                    : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+                title="프로젝트 탭 열기"
+              >
+                프로젝트
+              </button>
+            </div>
+            <div className="flex flex-col items-center gap-1.5 pt-2 border-t border-zinc-800/80">
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                onClick={() => void handleSaveProject(false)}
+                className="h-7 w-7 text-zinc-300 hover:text-white"
+                title="저장"
+              >
+                <Save className="w-3.5 h-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                onClick={() => setShowSafeZone((s) => !s)}
+                className={`h-7 w-7 ${
+                  showSafeZone
+                    ? 'text-sky-400 bg-sky-500/15 hover:bg-sky-500/25'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+                title="세이프존"
+              >
+                <Shield className="w-3.5 h-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                onClick={() => setShowCenterGuide((s) => !s)}
+                className={`h-7 w-7 ${
+                  showCenterGuide
+                    ? 'text-amber-400 bg-amber-500/15 hover:bg-amber-500/25'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+                title="중앙선"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                disabled={videoClips.length === 0 || exportState.active}
+                onClick={() => void handleExport(aspectRatio)}
+                className="h-7 w-7 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-950/40 disabled:opacity-40"
+                title={`현재 비율(${aspectRatio}) FHD 내보내기`}
+              >
+                <Download className="w-3.5 h-3.5" />
               </Button>
             </div>
-            <div className="p-3 border-b border-zinc-800 space-y-2">
-            <Button
-              type="button"
-              size="sm"
-              className="w-full bg-sky-500 hover:bg-sky-600 text-white text-xs"
-              onClick={() => void pickVideosWithHandles()}
-            >
-              <Upload className="w-3.5 h-3.5 mr-1.5" />
-              영상 추가 (2.7K / 4K)
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="w-full border-emerald-700/60 text-emerald-300 hover:bg-emerald-950/40 text-xs"
-              onClick={() => void pickMusicWithHandle()}
-            >
-              <Music className="w-3.5 h-3.5 mr-1.5" />
-              배경 음악 추가
-            </Button>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-3 space-y-2">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-              불러온 미디어
-            </p>
-            {Object.values(assets).length === 0 ? (
-              <p className="text-xs text-zinc-500 py-4 text-center">
-                상단 버튼으로 영상이나
-                <br />
-                음악 파일을 추가하세요.
-              </p>
-            ) : (
-              Object.values(assets).map((asset) => (
-                <div
-                  key={asset.id}
-                  className="rounded-md border border-zinc-800 bg-zinc-900/80 p-2 text-xs space-y-1"
+          </aside>
+        ) : (
+          <aside className="w-64 shrink-0 border-r border-zinc-800 bg-zinc-900/40 flex flex-col overflow-hidden">
+            {/* Brand Header */}
+            <div className="flex items-center justify-between px-3 py-2 border-b border-zinc-800/80 bg-zinc-900/80 shrink-0">
+              <div className="flex items-center gap-2 font-semibold text-sm min-w-0">
+                <Film className="w-4 h-4 text-sky-400 shrink-0" />
+                <span className="truncate">KrembleCut</span>
+              </div>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  onClick={() => setGuideOpen(true)}
+                  className="h-6 w-6 text-zinc-400 hover:text-sky-300"
+                  title="화면 구성 요소별 비주얼 가이드 보기"
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span
-                      className="font-medium text-zinc-200 min-w-0 truncate"
-                      title={asset.name}
-                    >
-                      {truncateMiddle(asset.name)}
-                    </span>
-                    <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-sky-300">
-                      {asset.resolutionTag}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-[11px] text-zinc-500">
-                    <span>{asset.duration.toFixed(1)}초</span>
-                    {asset.kind === 'video' && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        className="h-5 px-1.5 text-[11px] text-sky-400 hover:text-sky-300"
-                        onClick={() =>
-                          appendVideoAssetToTimeline(asset, aspectRatio)
-                        }
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  onClick={() => setLeftCollapsed(true)}
+                  className="h-6 w-6 text-zinc-400 hover:text-zinc-100"
+                  title="왼쪽 패널 접기"
+                >
+                  <PanelLeftClose className="w-3.5 h-3.5" />
+                </Button>
+              </div>
+            </div>
+
+            {/* 2-Tab Bar */}
+            <div className="grid grid-cols-2 gap-1 p-1.5 border-b border-zinc-800/80 bg-zinc-950/60 shrink-0">
+              {(
+                [
+                  { key: 'media', label: '미디어' },
+                  { key: 'project', label: '프로젝트' },
+                ] as const
+              ).map((tab) => {
+                const active = leftPanelTab === tab.key
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setLeftPanelTab(tab.key)}
+                    className={`h-7 rounded text-xs font-medium transition-colors ${
+                      active
+                        ? 'bg-sky-600 text-white shadow-sm'
+                        : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {leftPanelTab === 'media' ? (
+              <div
+                data-guide="media-panel"
+                className="flex-1 flex flex-col min-h-0 overflow-hidden"
+              >
+                <div className="p-3 border-b border-zinc-800 space-y-2 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="w-full bg-sky-500 hover:bg-sky-600 text-white text-xs"
+                    onClick={() => void pickVideosWithHandles()}
+                  >
+                    <Upload className="w-3.5 h-3.5 mr-1.5" />
+                    영상 추가 (2.7K / 4K)
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="w-full border-emerald-700/60 text-emerald-300 hover:bg-emerald-950/40 text-xs"
+                    onClick={() => void pickMusicWithHandle()}
+                  >
+                    <Music className="w-3.5 h-3.5 mr-1.5" />
+                    배경 음악 추가
+                  </Button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    불러온 미디어
+                  </p>
+                  {Object.values(assets).length === 0 ? (
+                    <p className="text-xs text-zinc-500 py-4 text-center">
+                      위 버튼으로 영상이나
+                      <br />
+                      음악 파일을 추가하세요.
+                    </p>
+                  ) : (
+                    Object.values(assets).map((asset) => (
+                      <div
+                        key={asset.id}
+                        className="rounded-md border border-zinc-800 bg-zinc-900/80 p-2 text-xs space-y-1"
                       >
-                        <Plus className="w-3 h-3 mr-0.5" />
-                        트랙에 추가
-                      </Button>
-                    )}
+                        <div className="flex items-center justify-between gap-1">
+                          <span
+                            className="font-medium text-zinc-200 min-w-0 truncate"
+                            title={asset.name}
+                          >
+                            {truncateMiddle(asset.name)}
+                          </span>
+                          <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-sky-300">
+                            {asset.resolutionTag}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-zinc-500">
+                          <span>{asset.duration.toFixed(1)}초</span>
+                          {asset.kind === 'video' && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              className="h-5 px-1.5 text-[11px] text-sky-400 hover:text-sky-300"
+                              onClick={() =>
+                                appendVideoAssetToTimeline(asset, aspectRatio)
+                              }
+                            >
+                              <Plus className="w-3 h-3 mr-0.5" />
+                              트랙에 추가
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto p-3 space-y-4">
+                {/* Project Save / Load */}
+                <div data-guide="header-save" className="space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    프로젝트 파일
+                  </p>
+                  {projectFileName && (
+                    <div
+                      className="rounded bg-zinc-800/90 border border-zinc-700/70 px-2.5 py-1.5 text-xs font-mono text-zinc-200 truncate"
+                      title={projectFileName}
+                    >
+                      {projectFileName}
+                    </div>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="w-full h-8 text-xs border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                    onClick={() => void handleSaveProject(false)}
+                    title="저장 (최초 1회 위치 지정 후 같은 파일에 바로 덮어쓰기)"
+                  >
+                    <Save className="w-3.5 h-3.5 mr-1.5" />
+                    저장
+                  </Button>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      className="h-7 text-[11px] border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                      onClick={() => void handleSaveProject(true)}
+                      title="새 위치/파일 이름으로 저장"
+                    >
+                      다른 이름으로
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      className="h-7 text-[11px] border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                      onClick={() => void handleOpenProjectWithPicker()}
+                      title="프로젝트 파일 불러오기"
+                    >
+                      <FolderOpen className="w-3 h-3 mr-1" />
+                      불러오기
+                    </Button>
                   </div>
                 </div>
-              ))
+
+                {/* Aspect Ratio */}
+                <div
+                  data-guide="aspect-ratio"
+                  className="space-y-2 pt-3 border-t border-zinc-800/80"
+                >
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    화면 비율
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-zinc-950 p-1 border border-zinc-800">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={aspectRatio === '16:9' ? 'default' : 'ghost'}
+                      className={`h-7 text-xs ${
+                        aspectRatio === '16:9'
+                          ? 'bg-sky-500 hover:bg-sky-600 text-white'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                      onClick={() => handleSwitchAspectRatio('16:9')}
+                    >
+                      <RectangleHorizontal className="w-3.5 h-3.5 mr-1" />
+                      16:9
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={aspectRatio === '9:16' ? 'default' : 'ghost'}
+                      className={`h-7 text-xs ${
+                        aspectRatio === '9:16'
+                          ? 'bg-sky-500 hover:bg-sky-600 text-white'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                      onClick={() => handleSwitchAspectRatio('9:16')}
+                    >
+                      <RectangleVertical className="w-3.5 h-3.5 mr-1" />
+                      9:16
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Preview Guides */}
+                <div className="space-y-2 pt-3 border-t border-zinc-800/80">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    미리보기 가이드
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={showSafeZone ? 'default' : 'outline'}
+                      className={`h-8 text-xs ${
+                        showSafeZone
+                          ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                          : 'border-zinc-700 text-zinc-300'
+                      }`}
+                      onClick={() => setShowSafeZone((s) => !s)}
+                    >
+                      <Shield className="w-3.5 h-3.5 mr-1" />
+                      세이프존
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={showCenterGuide ? 'default' : 'outline'}
+                      className={`h-8 text-xs ${
+                        showCenterGuide
+                          ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                          : 'border-zinc-700 text-zinc-300'
+                      }`}
+                      onClick={() => setShowCenterGuide((s) => !s)}
+                      title="가로·세로 중앙 가이드선 켜기/끄기"
+                    >
+                      <Crosshair className="w-3.5 h-3.5 mr-1" />
+                      중앙선
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Export & Thumbnail */}
+                <div
+                  data-guide="export-actions"
+                  className="space-y-2 pt-3 border-t border-zinc-800/80"
+                >
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    내보내기
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!activeVideoClip}
+                    className="w-full h-8 text-xs border-amber-500/50 text-amber-300 hover:bg-amber-950/40"
+                    onClick={() => {
+                      setIsPlaying(false)
+                      setThumbnailOpen(true)
+                    }}
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 mr-1.5" />
+                    현재 프레임 썸네일
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={videoClips.length === 0 || exportState.active}
+                    className="w-full h-8 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                    onClick={() => void handleExport(aspectRatio)}
+                    title={`현재 비율(${aspectRatio}) FHD MP4로 내보내기`}
+                  >
+                    <Download className="w-3.5 h-3.5 mr-1.5" />
+                    FHD 내보내기
+                  </Button>
+                </div>
+
+                {/* Help / Guide */}
+                <div className="pt-3 border-t border-zinc-800/80">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="w-full h-8 text-xs border-zinc-700 text-zinc-300 hover:text-white hover:bg-zinc-800"
+                    onClick={() => setGuideOpen(true)}
+                  >
+                    <HelpCircle className="w-3.5 h-3.5 mr-1.5 text-sky-400" />
+                    화면 가이드 보기
+                  </Button>
+                </div>
+              </div>
             )}
-          </div>
-        </aside>
+          </aside>
         )}
 
-        {/* Center: Canvas Preview + Transport */}
+        {/* Center: Canvas Preview + Vertical Right Transport */}
         <main
           data-guide="preview-stage"
-          className="flex-1 flex flex-col min-w-0 bg-zinc-950"
+          className="flex-1 flex flex-row min-w-0 bg-zinc-950"
         >
           <div
             ref={previewStageRef}
-            className="relative flex-1 flex items-center justify-center p-4 min-h-0 overflow-hidden bg-zinc-950 [container-type:size]"
+            className="relative flex-1 flex items-center justify-center p-2 min-w-0 min-h-0 overflow-hidden bg-zinc-950 [container-type:size]"
           >
             {isFullscreen && (
               <Button
@@ -3032,8 +3487,167 @@ function Editor() {
               </Button>
             )}
             <div
+              onDragStart={(e) => {
+                if (maskDrawMode) e.preventDefault()
+              }}
+              onContextMenu={(e) => {
+                if (!maskDrawMode) return
+                e.preventDefault()
+                if (
+                  maskDrawTool === 'polygon' &&
+                  pendingMaskPointsRef.current.length > 0
+                ) {
+                  updatePendingMaskPoints((prev) => prev.slice(0, -1))
+                  setMaskSnapToStart(false)
+                }
+              }}
+              onDoubleClick={(e) => {
+                if (maskDrawMode && maskDrawTool === 'polygon') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (pendingMaskPointsRef.current.length >= 3) {
+                    commitMaskPoints(pendingMaskPointsRef.current)
+                  }
+                }
+              }}
               onPointerDown={(e) => {
+                const targetMaskClip = activeVideoClip ?? selectedVideoClip
+                if (maskDrawMode) {
+                  if (!targetMaskClip || e.button !== 0) return
+                  e.preventDefault()
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  const x = Math.max(
+                    0,
+                    Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)),
+                  )
+                  const y = Math.max(
+                    0,
+                    Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)),
+                  )
+                  if (maskDrawTool === 'circle') {
+                    commitMaskPoints(
+                      buildCircleMaskPoints(
+                        x,
+                        y,
+                        maskCircleDiameterPx,
+                        aspectRatio,
+                      ),
+                    )
+                    return
+                  }
+                  if (maskDrawTool === 'polygon') {
+                    const currentPts = pendingMaskPointsRef.current
+                    const firstPt = currentPts[0]
+                    if (
+                      currentPts.length >= 3 &&
+                      firstPt &&
+                      Math.hypot(
+                        (x - firstPt.x) * rect.width,
+                        (y - firstPt.y) * rect.height,
+                      ) <= 14
+                    ) {
+                      commitMaskPoints(currentPts)
+                      return
+                    }
+                    const lastPt = currentPts[currentPts.length - 1]
+                    if (
+                      lastPt &&
+                      Math.hypot(
+                        (x - lastPt.x) * rect.width,
+                        (y - lastPt.y) * rect.height,
+                      ) < 3
+                    ) {
+                      return
+                    }
+                    updatePendingMaskPoints([...currentPts, { x, y }])
+                    setMaskCursorPos({ x, y })
+                    setMaskSnapToStart(false)
+                    return
+                  }
+                  if (maskDrawTool === 'rect') {
+                    maskRectStartRef.current = { x, y }
+                    maskDrawingActiveRef.current = true
+                    updatePendingMaskPoints([
+                      { x, y },
+                      { x, y },
+                      { x, y },
+                      { x, y },
+                    ])
+                    setMaskCursorPos({ x, y })
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId)
+                    } catch {
+                      // Ignore capture failures on non-mouse/synthetic pointers
+                    }
+                    return
+                  }
+                  // Lasso freehand drag start
+                  maskDrawingActiveRef.current = true
+                  updatePendingMaskPoints([{ x, y }])
+                  setMaskCursorPos({ x, y })
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId)
+                  } catch {
+                    // Ignore capture failures on non-mouse/synthetic pointers
+                  }
+                  return
+                }
+                if (
+                  focusEditMode &&
+                  activeVideoClip?.outOfFocus?.enabled &&
+                  e.button === 0
+                ) {
+                  e.preventDefault()
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  const x = Math.max(
+                    0,
+                    Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)),
+                  )
+                  const y = Math.max(
+                    0,
+                    Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)),
+                  )
+                  pushHistory()
+                  focusDraggingRef.current = true
+                  setVideoClips((prev) =>
+                    prev.map((c) =>
+                      c.id === activeVideoClip.id
+                        ? {
+                            ...c,
+                            outOfFocus: {
+                              ...DEFAULT_OUT_OF_FOCUS,
+                              ...(c.outOfFocus ?? {}),
+                              centerX: x,
+                              centerY: y,
+                            },
+                          }
+                        : c,
+                    ),
+                  )
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId)
+                  } catch {
+                    // Ignore capture failures
+                  }
+                  return
+                }
                 if (!activeVideoClip) return
+                setSelection({ kind: 'video', id: activeVideoClip.id })
+                previewDragRef.current = {
+                  clipId: activeVideoClip.id,
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origOffsetX: activeVideoClip.offsetX,
+                  origOffsetY: activeVideoClip.offsetY,
+                  hasMoved: false,
+                }
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId)
+                } catch {
+                  // Ignore capture failures
+                }
+              }}
+              onPointerMove={(e) => {
                 if (maskDrawMode) {
                   const rect = e.currentTarget.getBoundingClientRect()
                   const x = Math.max(
@@ -3044,23 +3658,85 @@ function Editor() {
                     0,
                     Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)),
                   )
-                  setPendingMaskPoints([{ x, y }])
-                  e.currentTarget.setPointerCapture(e.pointerId)
+                  setMaskCursorPos({ x, y })
+                  if (maskDrawTool === 'circle') {
+                    return
+                  }
+                  if (maskDrawTool === 'polygon') {
+                    const currentPts = pendingMaskPointsRef.current
+                    const firstPt = currentPts[0]
+                    setMaskSnapToStart(
+                      Boolean(
+                        currentPts.length >= 3 &&
+                          firstPt &&
+                          Math.hypot(
+                            (x - firstPt.x) * rect.width,
+                            (y - firstPt.y) * rect.height,
+                          ) <= 14,
+                      ),
+                    )
+                    return
+                  }
+                  if (!maskDrawingActiveRef.current) return
+                  if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) return
+                  if (maskDrawTool === 'rect' && maskRectStartRef.current) {
+                    const s = maskRectStartRef.current
+                    let ex = x
+                    let ey = y
+                    if (e.shiftKey) {
+                      const dxPx = (x - s.x) * rect.width
+                      const dyPx = (y - s.y) * rect.height
+                      const side = Math.max(Math.abs(dxPx), Math.abs(dyPx))
+                      ex = Math.max(
+                        0,
+                        Math.min(
+                          1,
+                          s.x + ((dxPx >= 0 ? 1 : -1) * side) / Math.max(1, rect.width),
+                        ),
+                      )
+                      ey = Math.max(
+                        0,
+                        Math.min(
+                          1,
+                          s.y + ((dyPx >= 0 ? 1 : -1) * side) / Math.max(1, rect.height),
+                        ),
+                      )
+                    }
+                    const x1 = Math.min(s.x, ex)
+                    const x2 = Math.max(s.x, ex)
+                    const y1 = Math.min(s.y, ey)
+                    const y2 = Math.max(s.y, ey)
+                    updatePendingMaskPoints([
+                      { x: x1, y: y1 },
+                      { x: x2, y: y1 },
+                      { x: x2, y: y2 },
+                      { x: x1, y: y2 },
+                    ])
+                    return
+                  }
+                  updatePendingMaskPoints((prev) => {
+                    const last = prev[prev.length - 1]
+                    if (
+                      last &&
+                      Math.hypot(
+                        (x - last.x) * rect.width,
+                        (y - last.y) * rect.height,
+                      ) < 3
+                    ) {
+                      return prev
+                    }
+                    return [...prev, { x, y }]
+                  })
                   return
                 }
-                setSelection({ kind: 'video', id: activeVideoClip.id })
-                previewDragRef.current = {
-                  clipId: activeVideoClip.id,
-                  startX: e.clientX,
-                  startY: e.clientY,
-                  origOffsetX: activeVideoClip.offsetX,
-                  origOffsetY: activeVideoClip.offsetY,
-                  hasMoved: false,
-                }
-                e.currentTarget.setPointerCapture(e.pointerId)
-              }}
-              onPointerMove={(e) => {
-                if (maskDrawMode && e.buttons === 1) {
+                if (
+                  focusDraggingRef.current &&
+                  activeVideoClip?.outOfFocus?.enabled
+                ) {
+                  if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+                    focusDraggingRef.current = false
+                    return
+                  }
                   const rect = e.currentTarget.getBoundingClientRect()
                   const x = Math.max(
                     0,
@@ -3070,13 +3746,21 @@ function Editor() {
                     0,
                     Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)),
                   )
-                  setPendingMaskPoints((prev) => {
-                    const last = prev[prev.length - 1]
-                    if (last && Math.hypot(x - last.x, y - last.y) < 0.008) {
-                      return prev
-                    }
-                    return [...prev, { x, y }]
-                  })
+                  setVideoClips((prev) =>
+                    prev.map((c) =>
+                      c.id === activeVideoClip.id
+                        ? {
+                            ...c,
+                            outOfFocus: {
+                              ...DEFAULT_OUT_OF_FOCUS,
+                              ...(c.outOfFocus ?? {}),
+                              centerX: x,
+                              centerY: y,
+                            },
+                          }
+                        : c,
+                    ),
+                  )
                   return
                 }
                 const drag = previewDragRef.current
@@ -3105,48 +3789,56 @@ function Editor() {
                   ),
                 )
               }}
-              onPointerUp={() => {
+              onPointerLeave={() => {
+                if (maskDrawMode && !maskDrawingActiveRef.current) {
+                  setMaskCursorPos(null)
+                  setMaskSnapToStart(false)
+                }
+              }}
+              onPointerUp={(e) => {
                 if (maskDrawMode) {
-                  if (activeVideoClip && pendingMaskPoints.length >= 3) {
-                    const refTime =
-                      pendingRefSourceTime ??
-                      activeVideoClip.sourceStart +
-                        Math.max(0, playhead - activeVideoClip.timelineStart)
-                    const newMask: VideoMaskRegion = {
-                      id: `mask-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                      mode: maskDrawMode,
-                      points: pendingMaskPoints,
-                      refSourceTime:
-                        maskDrawMode === 'clean-plate' ? refTime : undefined,
-                      featherPx: 14,
-                      blurPx: maskDrawMode === 'blur' ? 24 : undefined,
-                    }
-                    pushHistory()
-                    setVideoClips((prev) =>
-                      prev.map((c) =>
-                        c.id === activeVideoClip.id
-                          ? { ...c, masks: [...(c.masks ?? []), newMask] }
-                          : c,
-                      ),
-                    )
-                    if (maskDrawMode === 'clean-plate') {
-                      ensureCleanPlate(activeVideoClip.assetId, refTime, () => {
-                        drawPreviewRef.current()
-                      })
-                    }
+                  if (
+                    maskDrawTool === 'polygon' ||
+                    maskDrawTool === 'circle'
+                  ) {
+                    return
                   }
-                  setPendingMaskPoints([])
-                  setMaskDrawMode(null)
+                  if (!maskDrawingActiveRef.current) return
+                  maskDrawingActiveRef.current = false
+                  const latestPts = pendingMaskPointsRef.current
+                  if (maskDrawTool === 'rect') {
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    if (latestPts.length === 4) {
+                      const xs = latestPts.map((p) => p.x)
+                      const ys = latestPts.map((p) => p.y)
+                      const wPx = (Math.max(...xs) - Math.min(...xs)) * rect.width
+                      const hPx = (Math.max(...ys) - Math.min(...ys)) * rect.height
+                      if (wPx >= 6 && hPx >= 6) {
+                        commitMaskPoints(latestPts)
+                        return
+                      }
+                    }
+                    resetMaskDraft()
+                    return
+                  }
+                  if (latestPts.length >= 3) {
+                    commitMaskPoints(latestPts)
+                  } else {
+                    resetMaskDraft()
+                  }
                   return
                 }
+                focusDraggingRef.current = false
                 previewDragRef.current = null
               }}
               onPointerCancel={() => {
-                setPendingMaskPoints([])
+                resetMaskDraft()
+                focusDraggingRef.current = false
                 previewDragRef.current = null
               }}
-              className={`relative flex items-center justify-center rounded-md border border-zinc-800 shadow-2xl bg-black overflow-hidden ${
-                maskDrawMode
+              className={`relative flex items-center justify-center rounded-md border border-zinc-800 shadow-2xl bg-black overflow-hidden select-none touch-none ${
+                maskDrawMode ||
+                (focusEditMode && activeVideoClip?.outOfFocus?.enabled)
                   ? 'cursor-crosshair'
                   : activeVideoClip
                     ? 'cursor-move'
@@ -3193,48 +3885,571 @@ function Editor() {
                 ref={previewCanvasRef}
                 className="pointer-events-none absolute inset-0 z-10 w-full h-full"
               />
-              {(pendingMaskPoints.length > 0 || maskDrawMode) && (
-                <svg
-                  viewBox="0 0 100 100"
-                  preserveAspectRatio="none"
-                  className="pointer-events-none absolute inset-0 z-20 w-full h-full"
-                >
-                  {activeVideoClip?.masks?.map((mask) => (
-                    <polygon
-                      key={mask.id}
-                      points={mask.points
-                        .map((p) => `${p.x * 100},${p.y * 100}`)
-                        .join(' ')}
-                      fill={
-                        mask.mode === 'clean-plate'
-                          ? 'rgba(16, 185, 129, 0.14)'
-                          : 'rgba(56, 189, 248, 0.14)'
-                      }
-                      stroke={
-                        mask.mode === 'clean-plate' ? '#34d399' : '#38bdf8'
-                      }
-                      strokeWidth="0.45"
-                      strokeDasharray="1.2 0.8"
-                    />
-                  ))}
-                  {pendingMaskPoints.length > 1 && (
-                    <polygon
-                      points={pendingMaskPoints
-                        .map((p) => `${p.x * 100},${p.y * 100}`)
-                        .join(' ')}
-                      fill={
-                        maskDrawMode === 'clean-plate'
-                          ? 'rgba(16, 185, 129, 0.28)'
-                          : 'rgba(56, 189, 248, 0.28)'
-                      }
-                      stroke={
-                        maskDrawMode === 'clean-plate' ? '#34d399' : '#38bdf8'
-                      }
-                      strokeWidth="0.6"
-                    />
-                  )}
-                </svg>
-              )}
+              {(pendingMaskPoints.length > 0 || maskDrawMode) &&
+                (() => {
+                  const vw = CANVAS_PRESETS[aspectRatio].width
+                  const vh = CANVAS_PRESETS[aspectRatio].height
+                  const accent =
+                    maskDrawMode === 'clean-plate' ? '#34d399' : '#38bdf8'
+                  const fillRgba =
+                    maskDrawMode === 'clean-plate'
+                      ? 'rgba(16, 185, 129, 0.24)'
+                      : 'rgba(56, 189, 248, 0.24)'
+                  const lastPt =
+                    pendingMaskPoints[pendingMaskPoints.length - 1] ?? null
+                  const rubberTarget = maskSnapToStart
+                    ? pendingMaskPoints[0]
+                    : maskCursorPos
+                  const polyPreviewPts =
+                    maskDrawTool === 'polygon' &&
+                    rubberTarget &&
+                    !maskSnapToStart &&
+                    pendingMaskPoints.length >= 2
+                      ? [...pendingMaskPoints, rubberTarget]
+                      : pendingMaskPoints
+
+                  return (
+                    <>
+                      <svg
+                        viewBox={`0 0 ${vw} ${vh}`}
+                        className="pointer-events-none absolute inset-0 z-20 w-full h-full"
+                      >
+                        {activeVideoClip?.masks?.map((mask) => {
+                          const mColor =
+                            mask.mode === 'clean-plate' ? '#34d399' : '#38bdf8'
+                          const mFill =
+                            mask.mode === 'clean-plate'
+                              ? 'rgba(16, 185, 129, 0.14)'
+                              : 'rgba(56, 189, 248, 0.14)'
+                          const ptsStr = mask.points
+                            .map((p) => `${p.x * vw},${p.y * vh}`)
+                            .join(' ')
+                          return (
+                            <g key={mask.id}>
+                              <polygon
+                                points={ptsStr}
+                                fill={mFill}
+                                stroke="rgba(0, 0, 0, 0.75)"
+                                strokeWidth={5}
+                                strokeDasharray="12 8"
+                              />
+                              <polygon
+                                points={ptsStr}
+                                fill="none"
+                                stroke={mColor}
+                                strokeWidth={2.5}
+                                strokeDasharray="12 8"
+                              />
+                            </g>
+                          )
+                        })}
+
+                        {polyPreviewPts.length >= 3 && (
+                          <polygon
+                            points={polyPreviewPts
+                              .map((p) => `${p.x * vw},${p.y * vh}`)
+                              .join(' ')}
+                            fill={fillRgba}
+                            stroke="none"
+                          />
+                        )}
+
+                        {maskDrawTool === 'rect' &&
+                          pendingMaskPoints.length === 4 && (
+                            <g>
+                              <polygon
+                                points={pendingMaskPoints
+                                  .map((p) => `${p.x * vw},${p.y * vh}`)
+                                  .join(' ')}
+                                fill={fillRgba}
+                                stroke="rgba(0, 0, 0, 0.85)"
+                                strokeWidth={6}
+                              />
+                              <polygon
+                                points={pendingMaskPoints
+                                  .map((p) => `${p.x * vw},${p.y * vh}`)
+                                  .join(' ')}
+                                fill="none"
+                                stroke={accent}
+                                strokeWidth={3}
+                              />
+                            </g>
+                          )}
+
+                        {maskDrawTool !== 'rect' &&
+                          pendingMaskPoints.length >= 2 && (
+                            <g>
+                              <polyline
+                                points={pendingMaskPoints
+                                  .map((p) => `${p.x * vw},${p.y * vh}`)
+                                  .join(' ')}
+                                fill="none"
+                                stroke="rgba(0, 0, 0, 0.85)"
+                                strokeWidth={6}
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                              <polyline
+                                points={pendingMaskPoints
+                                  .map((p) => `${p.x * vw},${p.y * vh}`)
+                                  .join(' ')}
+                                fill="none"
+                                stroke={accent}
+                                strokeWidth={3}
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            </g>
+                          )}
+
+                        {maskDrawTool === 'lasso' &&
+                          pendingMaskPoints.length >= 2 &&
+                          lastPt && (
+                            <line
+                              x1={lastPt.x * vw}
+                              y1={lastPt.y * vh}
+                              x2={pendingMaskPoints[0].x * vw}
+                              y2={pendingMaskPoints[0].y * vh}
+                              stroke={accent}
+                              strokeWidth={2.5}
+                              strokeDasharray="10 8"
+                              opacity={0.75}
+                            />
+                          )}
+
+                        {maskDrawTool === 'polygon' &&
+                          lastPt &&
+                          rubberTarget && (
+                            <g>
+                              <line
+                                x1={lastPt.x * vw}
+                                y1={lastPt.y * vh}
+                                x2={rubberTarget.x * vw}
+                                y2={rubberTarget.y * vh}
+                                stroke="rgba(0, 0, 0, 0.8)"
+                                strokeWidth={5}
+                                strokeDasharray="12 8"
+                              />
+                              <line
+                                x1={lastPt.x * vw}
+                                y1={lastPt.y * vh}
+                                x2={rubberTarget.x * vw}
+                                y2={rubberTarget.y * vh}
+                                stroke={maskSnapToStart ? '#fde047' : accent}
+                                strokeWidth={2.5}
+                                strokeDasharray="12 8"
+                              />
+                            </g>
+                          )}
+
+                        {maskDrawTool === 'polygon' &&
+                          pendingMaskPoints.map((pt, idx) => {
+                            const isStart = idx === 0
+                            const canClose =
+                              isStart && pendingMaskPoints.length >= 3
+                            return (
+                              <g key={`v-${idx}`}>
+                                {canClose && (
+                                  <circle
+                                    cx={pt.x * vw}
+                                    cy={pt.y * vh}
+                                    r={maskSnapToStart ? 18 : 13}
+                                    fill={
+                                      maskSnapToStart
+                                        ? 'rgba(250, 204, 21, 0.25)'
+                                        : 'none'
+                                    }
+                                    stroke={maskSnapToStart ? '#fde047' : accent}
+                                    strokeWidth={3}
+                                  />
+                                )}
+                                <circle
+                                  cx={pt.x * vw}
+                                  cy={pt.y * vh}
+                                  r={isStart ? 8 : 6}
+                                  fill={
+                                    isStart && maskSnapToStart
+                                      ? '#fde047'
+                                      : '#ffffff'
+                                  }
+                                  stroke="rgba(0, 0, 0, 0.9)"
+                                  strokeWidth={2.5}
+                                />
+                              </g>
+                            )
+                          })}
+
+                        {maskDrawTool === 'lasso' &&
+                          pendingMaskPoints.length >= 1 && (
+                            <g>
+                              <circle
+                                cx={pendingMaskPoints[0].x * vw}
+                                cy={pendingMaskPoints[0].y * vh}
+                                r={7}
+                                fill="#ffffff"
+                                stroke="rgba(0, 0, 0, 0.9)"
+                                strokeWidth={2.5}
+                              />
+                              {lastPt && pendingMaskPoints.length >= 2 && (
+                                <circle
+                                  cx={lastPt.x * vw}
+                                  cy={lastPt.y * vh}
+                                  r={5}
+                                  fill={accent}
+                                  stroke="rgba(0, 0, 0, 0.9)"
+                                  strokeWidth={2}
+                                />
+                              )}
+                            </g>
+                          )}
+                        {maskDrawTool === 'circle' && maskCursorPos && (
+                          <g>
+                            <circle
+                              cx={maskCursorPos.x * vw}
+                              cy={maskCursorPos.y * vh}
+                              r={Math.max(10, maskCircleDiameterPx / 2)}
+                              fill={fillRgba}
+                              stroke="rgba(0, 0, 0, 0.85)"
+                              strokeWidth={5}
+                            />
+                            <circle
+                              cx={maskCursorPos.x * vw}
+                              cy={maskCursorPos.y * vh}
+                              r={Math.max(10, maskCircleDiameterPx / 2)}
+                              fill="none"
+                              stroke={accent}
+                              strokeWidth={2.5}
+                              strokeDasharray="10 6"
+                            />
+                            <circle
+                              cx={maskCursorPos.x * vw}
+                              cy={maskCursorPos.y * vh}
+                              r={4}
+                              fill={accent}
+                              stroke="rgba(0, 0, 0, 0.9)"
+                              strokeWidth={1.5}
+                            />
+                          </g>
+                        )}
+                      </svg>
+
+                      {maskDrawMode && (
+                        <div
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 rounded-full bg-zinc-950/90 border border-zinc-700/80 px-2.5 py-1 text-[11px] text-zinc-200 whitespace-nowrap shadow-lg"
+                        >
+                          <div className="flex items-center gap-1 pr-1.5 border-r border-zinc-700/80">
+                            {(
+                              [
+                                { key: 'polygon', label: '다각형' },
+                                { key: 'lasso', label: '자유 올가미' },
+                                { key: 'rect', label: '사각형' },
+                                { key: 'circle', label: '원' },
+                              ] as const
+                            ).map((tool) => (
+                              <button
+                                key={`stage-tool-${tool.key}`}
+                                type="button"
+                                onClick={() => {
+                                  resetMaskDraft()
+                                  setMaskDrawTool(tool.key)
+                                }}
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors ${
+                                  maskDrawTool === tool.key
+                                    ? 'bg-amber-600 text-white'
+                                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                                }`}
+                              >
+                                {tool.label}
+                              </button>
+                            ))}
+                          </div>
+                          {maskDrawTool === 'circle' && (
+                            <div className="flex items-center gap-1 pr-1.5 border-r border-zinc-700/80">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setMaskCircleDiameterPx((d) =>
+                                    Math.max(20, d - 20),
+                                  )
+                                }
+                                className="w-4 h-4 flex items-center justify-center rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] leading-none"
+                                title="원 지름 줄이기 ([)"
+                              >
+                                -
+                              </button>
+                              <span className="min-w-[40px] text-center tabular-nums text-[10px] text-amber-300 font-medium">
+                                {maskCircleDiameterPx}px
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setMaskCircleDiameterPx((d) =>
+                                    Math.min(800, d + 20),
+                                  )
+                                }
+                                className="w-4 h-4 flex items-center justify-center rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] leading-none"
+                                title="원 지름 키우기 (])"
+                              >
+                                +
+                              </button>
+                            </div>
+                          )}
+                          <span>
+                            {maskDrawTool === 'polygon'
+                              ? pendingMaskPoints.length === 0
+                                ? '클릭으로 점 추가 (Esc: 종료)'
+                                : pendingMaskPoints.length < 3
+                                  ? '클릭 추가 · 우클릭/Backspace 취소'
+                                  : '시작점 클릭·더블클릭·Enter 완성'
+                              : maskDrawTool === 'lasso'
+                                ? '마우스 누른 채 드래그해 한 바퀴 그리기'
+                                : maskDrawTool === 'rect'
+                                  ? '드래그로 사각형 (Shift: 정사각형)'
+                                  : '클릭 한 번으로 원형 적용 ([ / ] 크기)'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={cancelMaskDrawing}
+                            className="ml-0.5 text-zinc-400 hover:text-white"
+                            title="그리기 종료 (Esc)"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+
+                      {maskDrawMode &&
+                        maskDrawTool === 'polygon' &&
+                        pendingMaskPoints.length > 0 && (
+                          <div
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 rounded-md bg-zinc-950/90 border border-zinc-700 px-2 py-1 shadow-xl"
+                          >
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              className="h-6 px-2 text-[11px] border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                              onClick={() => {
+                                updatePendingMaskPoints((prev) => prev.slice(0, -1))
+                                setMaskSnapToStart(false)
+                              }}
+                            >
+                              점 취소
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              disabled={pendingMaskPoints.length < 3}
+                              className="h-6 px-2 text-[11px] bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
+                              onClick={() => commitMaskPoints(pendingMaskPoints)}
+                            >
+                              영역 완성 ({pendingMaskPoints.length}점)
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              className="h-6 px-2 text-[11px] text-zinc-400 hover:text-white"
+                              onClick={resetMaskDraft}
+                            >
+                              초기화
+                            </Button>
+                          </div>
+                        )}
+                    </>
+                  )
+                })()}
+              {!maskDrawMode &&
+                focusEditMode &&
+                activeVideoClip?.outOfFocus?.enabled &&
+                (() => {
+                  const vw = CANVAS_PRESETS[aspectRatio].width
+                  const vh = CANVAS_PRESETS[aspectRatio].height
+                  const oof = {
+                    ...DEFAULT_OUT_OF_FOCUS,
+                    ...activeVideoClip.outOfFocus,
+                  }
+                  const cx = oof.centerX * vw
+                  const cy = oof.centerY * vh
+                  const outerMult = 1 + oof.feather * 2.5
+                  return (
+                    <>
+                      <svg
+                        viewBox={`0 0 ${vw} ${vh}`}
+                        className="pointer-events-none absolute inset-0 z-20 w-full h-full"
+                      >
+                        {oof.shape === 'radial' ? (
+                          <g
+                            transform={`translate(${cx} ${cy}) rotate(${oof.rotationDeg})`}
+                          >
+                            <ellipse
+                              cx={0}
+                              cy={0}
+                              rx={Math.max(4, oof.radiusX * vw)}
+                              ry={Math.max(4, oof.radiusY * vh)}
+                              fill="none"
+                              stroke="rgba(0, 0, 0, 0.75)"
+                              strokeWidth={5}
+                            />
+                            <ellipse
+                              cx={0}
+                              cy={0}
+                              rx={Math.max(4, oof.radiusX * vw)}
+                              ry={Math.max(4, oof.radiusY * vh)}
+                              fill="none"
+                              stroke="#22d3ee"
+                              strokeWidth={2.5}
+                            />
+                            <ellipse
+                              cx={0}
+                              cy={0}
+                              rx={Math.max(4, oof.radiusX * vw * outerMult)}
+                              ry={Math.max(4, oof.radiusY * vh * outerMult)}
+                              fill="none"
+                              stroke="#22d3ee"
+                              strokeWidth={2}
+                              strokeDasharray="10 8"
+                              opacity={0.75}
+                            />
+                          </g>
+                        ) : (
+                          (() => {
+                            const bandY = Math.max(4, oof.radiusY * vh)
+                            const outerY = bandY + Math.max(4, oof.feather * vh)
+                            const spanX = Math.max(vw, vh) * 1.6
+                            return (
+                              <g
+                                transform={`translate(${cx} ${cy}) rotate(${oof.rotationDeg})`}
+                              >
+                                {[-bandY, bandY].map((yPos, i) => (
+                                  <g key={`band-${i}`}>
+                                    <line
+                                      x1={-spanX}
+                                      y1={yPos}
+                                      x2={spanX}
+                                      y2={yPos}
+                                      stroke="rgba(0, 0, 0, 0.75)"
+                                      strokeWidth={5}
+                                    />
+                                    <line
+                                      x1={-spanX}
+                                      y1={yPos}
+                                      x2={spanX}
+                                      y2={yPos}
+                                      stroke="#22d3ee"
+                                      strokeWidth={2.5}
+                                    />
+                                  </g>
+                                ))}
+                                {[-outerY, outerY].map((yPos, i) => (
+                                  <line
+                                    key={`outer-${i}`}
+                                    x1={-spanX}
+                                    y1={yPos}
+                                    x2={spanX}
+                                    y2={yPos}
+                                    stroke="#22d3ee"
+                                    strokeWidth={2}
+                                    strokeDasharray="10 8"
+                                    opacity={0.75}
+                                  />
+                                ))}
+                              </g>
+                            )
+                          })()
+                        )}
+                        <g transform={`translate(${cx} ${cy})`}>
+                          <line
+                            x1={-16}
+                            y1={0}
+                            x2={16}
+                            y2={0}
+                            stroke="rgba(0, 0, 0, 0.85)"
+                            strokeWidth={4}
+                          />
+                          <line
+                            x1={0}
+                            y1={-16}
+                            x2={0}
+                            y2={16}
+                            stroke="rgba(0, 0, 0, 0.85)"
+                            strokeWidth={4}
+                          />
+                          <line
+                            x1={-16}
+                            y1={0}
+                            x2={16}
+                            y2={0}
+                            stroke="#22d3ee"
+                            strokeWidth={2}
+                          />
+                          <line
+                            x1={0}
+                            y1={-16}
+                            x2={0}
+                            y2={16}
+                            stroke="#22d3ee"
+                            strokeWidth={2}
+                          />
+                          <circle
+                            cx={0}
+                            cy={0}
+                            r={6}
+                            fill="#ffffff"
+                            stroke="#0891b2"
+                            strokeWidth={2.5}
+                          />
+                        </g>
+                      </svg>
+
+                      <div
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 rounded-full bg-zinc-950/90 border border-cyan-700/70 px-2.5 py-1 text-[11px] text-zinc-200 whitespace-nowrap shadow-lg"
+                      >
+                        <div className="flex items-center gap-1 pr-1.5 border-r border-zinc-700/80">
+                          {(
+                            [
+                              { key: 'radial', label: '원형 / 타원' },
+                              { key: 'linear', label: '틸트시프트' },
+                            ] as const
+                          ).map((sh) => (
+                            <button
+                              key={`focus-pill-${sh.key}`}
+                              type="button"
+                              onClick={() =>
+                                updateSelectedOutOfFocus(
+                                  { shape: sh.key },
+                                  true,
+                                )
+                              }
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors ${
+                                oof.shape === sh.key
+                                  ? 'bg-cyan-600 text-white'
+                                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                              }`}
+                            >
+                              {sh.label}
+                            </button>
+                          ))}
+                        </div>
+                        <span>미리보기 클릭·드래그로 초점 이동</span>
+                        <button
+                          type="button"
+                          onClick={() => setFocusEditMode(false)}
+                          className="ml-0.5 text-zinc-400 hover:text-white"
+                          title="초점 조정 종료 (Esc)"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </>
+                  )
+                })()}
               {showSafeZone && (
                 <>
                   <div
@@ -3285,8 +4500,21 @@ function Editor() {
             </div>
           </div>
 
-          {/* Transport Bar */}
-          <div className="flex items-center justify-center gap-3 py-2 px-4 border-t border-zinc-800/80 bg-zinc-900/50">
+          {/* Vertical Right Transport Rail */}
+          <div className="w-14 shrink-0 flex flex-col items-center justify-center gap-2 py-2 px-1 border-l border-zinc-800/80 bg-zinc-900/50">
+            <Button
+              type="button"
+              size="icon-sm"
+              className="h-9 w-9 bg-sky-500 hover:bg-sky-600 text-white"
+              onClick={togglePlay}
+              title="재생 / 일시정지 (Space)"
+            >
+              {isPlaying ? (
+                <Pause className="w-4 h-4" />
+              ) : (
+                <Play className="w-4 h-4" />
+              )}
+            </Button>
             <Button
               type="button"
               size="icon-sm"
@@ -3313,20 +4541,6 @@ function Editor() {
             </Button>
             <Button
               type="button"
-              size="sm"
-              className="h-8 px-4 bg-sky-500 hover:bg-sky-600 text-white"
-              onClick={togglePlay}
-              title="재생 / 일시정지 (Space)"
-            >
-              {isPlaying ? (
-                <Pause className="w-4 h-4 mr-1" />
-              ) : (
-                <Play className="w-4 h-4 mr-1" />
-              )}
-              {isPlaying ? '일시정지' : '재생'}
-            </Button>
-            <Button
-              type="button"
               size="icon-sm"
               variant="ghost"
               onClick={() => {
@@ -3337,16 +4551,20 @@ function Editor() {
             >
               <ChevronRight className="w-4 h-4" />
             </Button>
-            <span className="ml-2 font-mono text-xs text-zinc-300">
-              {formatTimecode(playhead, DEFAULT_FPS)} /{' '}
-              {formatTimecode(totalDuration, DEFAULT_FPS)}
-            </span>
+            <div className="my-1 flex flex-col items-center font-mono text-[10px] tabular-nums text-center leading-tight">
+              <span className="text-zinc-200">
+                {formatTimecode(playhead, DEFAULT_FPS)}
+              </span>
+              <span className="text-zinc-500">
+                {formatTimecode(totalDuration, DEFAULT_FPS)}
+              </span>
+            </div>
             <Button
               type="button"
               size="xs"
               variant="outline"
               onClick={() => setPlaybackRate((r) => (r === 2 ? 1 : 2))}
-              className={`h-7 px-2 font-mono text-[11px] ${
+              className={`h-7 w-10 px-0 font-mono text-[11px] ${
                 playbackRate === 2
                   ? 'border-amber-500/70 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
                   : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
@@ -3357,18 +4575,17 @@ function Editor() {
             </Button>
             <Button
               type="button"
-              size="sm"
+              size="icon-sm"
               variant="outline"
               onClick={() => void toggleFullscreen()}
-              className="ml-2 h-8 px-2.5 text-xs border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+              className="h-8 w-8 border-zinc-700 text-zinc-200 hover:bg-zinc-800"
               title="전체 화면 미리보기 (ESC로 종료)"
             >
               {isFullscreen ? (
-                <Minimize2 className="w-3.5 h-3.5 mr-1" />
+                <Minimize2 className="w-3.5 h-3.5" />
               ) : (
-                <Maximize2 className="w-3.5 h-3.5 mr-1" />
+                <Maximize2 className="w-3.5 h-3.5" />
               )}
-              전체화면
             </Button>
           </div>
         </main>
@@ -3933,10 +5150,7 @@ function Editor() {
                           <button
                             type="button"
                             className="text-[11px] text-zinc-400 hover:text-zinc-200 underline"
-                            onClick={() => {
-                              setMaskDrawMode(null)
-                              setPendingMaskPoints([])
-                            }}
+                            onClick={cancelMaskDrawing}
                           >
                             그리기 취소
                           </button>
@@ -3996,7 +5210,7 @@ function Editor() {
                             }`}
                             onClick={() => {
                               setIsPlaying(false)
-                              setPendingMaskPoints([])
+                              resetMaskDraft()
                               setMaskDrawMode((m) =>
                                 m === 'clean-plate' ? null : 'clean-plate',
                               )
@@ -4017,7 +5231,7 @@ function Editor() {
                             }`}
                             onClick={() => {
                               setIsPlaying(false)
-                              setPendingMaskPoints([])
+                              resetMaskDraft()
                               setMaskDrawMode((m) =>
                                 m === 'blur' ? null : 'blur',
                               )
@@ -4028,10 +5242,149 @@ function Editor() {
                         </div>
 
                         {maskDrawMode && (
-                          <p className="text-[11px] text-amber-300 leading-relaxed">
-                            미리보기 화면에서 제거/블러할 영역을 마우스로 자유롭게
-                            그려주세요.
-                          </p>
+                          <div className="space-y-1.5 rounded border border-zinc-800 bg-zinc-900/60 p-2">
+                            <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                              <span>선택 도구 (포토샵 방식)</span>
+                            </div>
+                            <div className="grid grid-cols-4 gap-1">
+                              {(
+                                [
+                                  { key: 'polygon', label: '다각형' },
+                                  { key: 'lasso', label: '자유 올가미' },
+                                  { key: 'rect', label: '사각형' },
+                                  { key: 'circle', label: '원' },
+                                ] as const
+                              ).map((tool) => {
+                                const active = maskDrawTool === tool.key
+                                return (
+                                  <Button
+                                    key={tool.key}
+                                    type="button"
+                                    size="xs"
+                                    variant={active ? 'default' : 'outline'}
+                                    className={`h-6 px-1 text-[11px] ${
+                                      active
+                                        ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                                        : 'border-zinc-700 text-zinc-300'
+                                    }`}
+                                    onClick={() => {
+                                      resetMaskDraft()
+                                      setMaskDrawTool(tool.key)
+                                    }}
+                                  >
+                                    {tool.label}
+                                  </Button>
+                                )
+                              })}
+                            </div>
+                            {maskDrawTool === 'circle' && (
+                              <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
+                                <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                                  <span>원 지름 (px)</span>
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="number"
+                                      min={20}
+                                      max={800}
+                                      step={4}
+                                      value={maskCircleDiameterPx}
+                                      onChange={(e) => {
+                                        const v = Number(e.target.value)
+                                        if (Number.isFinite(v)) {
+                                          setMaskCircleDiameterPx(
+                                            Math.max(
+                                              20,
+                                              Math.min(800, Math.round(v)),
+                                            ),
+                                          )
+                                        }
+                                      }}
+                                      className="w-14 rounded bg-zinc-950 border border-zinc-700 px-1.5 py-0.5 text-right text-[11px] text-zinc-200 tabular-nums focus:outline-none focus:border-amber-500"
+                                    />
+                                    <span className="text-[10px] text-zinc-500">
+                                      px
+                                    </span>
+                                  </div>
+                                </div>
+                                <Slider
+                                  min={20}
+                                  max={600}
+                                  step={4}
+                                  value={[Math.min(600, maskCircleDiameterPx)]}
+                                  onValueChange={(raw) => {
+                                    const val = Array.isArray(raw)
+                                      ? raw[0]
+                                      : raw
+                                    setMaskCircleDiameterPx(val)
+                                  }}
+                                />
+                              </div>
+                            )}
+                            <div className="pt-1 border-t border-zinc-800/80 space-y-2">
+                              <div className="space-y-1">
+                                <div className="flex justify-between text-[10px] text-zinc-400">
+                                  <span>가장자리 부드럽게 (Feather)</span>
+                                  <span className="font-mono">
+                                    {maskDrawMode === 'blur'
+                                      ? lastBlurFeatherPx
+                                      : lastCleanPlateFeatherPx}
+                                    px
+                                  </span>
+                                </div>
+                                <Slider
+                                  value={[
+                                    maskDrawMode === 'blur'
+                                      ? lastBlurFeatherPx
+                                      : lastCleanPlateFeatherPx,
+                                  ]}
+                                  min={0}
+                                  max={48}
+                                  step={1}
+                                  onValueChange={(raw) => {
+                                    const val = Array.isArray(raw)
+                                      ? raw[0]
+                                      : (raw as number)
+                                    if (maskDrawMode === 'blur') {
+                                      setLastBlurFeatherPx(val)
+                                    } else {
+                                      setLastCleanPlateFeatherPx(val)
+                                    }
+                                  }}
+                                />
+                              </div>
+                              {maskDrawMode === 'blur' && (
+                                <div className="space-y-1">
+                                  <div className="flex justify-between text-[10px] text-zinc-400">
+                                    <span>블러 강도</span>
+                                    <span className="font-mono">
+                                      {lastBlurPx}px
+                                    </span>
+                                  </div>
+                                  <Slider
+                                    value={[lastBlurPx]}
+                                    min={4}
+                                    max={64}
+                                    step={2}
+                                    onValueChange={(raw) => {
+                                      const val = Array.isArray(raw)
+                                        ? raw[0]
+                                        : (raw as number)
+                                      setLastBlurPx(val)
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-amber-300 leading-relaxed">
+                              {maskDrawTool === 'polygon'
+                                ? '미리보기에서 클릭해 점을 찍고, 시작점 클릭·더블클릭·Enter로 영역을 완성하세요. (우클릭/Backspace: 점 취소)'
+                                : maskDrawTool === 'lasso'
+                                  ? '미리보기에서 마우스를 누른 채 자유롭게 그려 영역을 선택하세요.'
+                                  : maskDrawTool === 'rect'
+                                    ? '미리보기에서 드래그해 사각형 영역을 선택하세요. (Shift: 정사각형)'
+                                    : '미리보기에서 원하는 위치를 한 번 클릭하면 원형으로 바로 적용됩니다. ([ / ] 키로 지름 조절)'}
+                            </p>
+                          </div>
                         )}
                       </div>
 
@@ -4053,7 +5406,9 @@ function Editor() {
                                   #{idx + 1}{' '}
                                   {mask.mode === 'clean-plate'
                                     ? `배경 교체 (${(mask.refSourceTime ?? selectedVideoClip.sourceStart).toFixed(2)}s)`
-                                    : '가우시안 블러'}
+                                    : mask.invert
+                                      ? '가우시안 블러 (바깥)'
+                                      : '가우시안 블러'}
                                 </span>
                                 <Button
                                   type="button"
@@ -4094,6 +5449,11 @@ function Editor() {
                                   step={1}
                                   onValueChange={(val) => {
                                     const v = Array.isArray(val) ? val[0] : (val as number)
+                                    if (mask.mode === 'blur') {
+                                      setLastBlurFeatherPx(v)
+                                    } else {
+                                      setLastCleanPlateFeatherPx(v)
+                                    }
                                     setVideoClips((prev) =>
                                       prev.map((c) =>
                                         c.id === selectedVideoClip.id
@@ -4113,36 +5473,88 @@ function Editor() {
                               </div>
 
                               {mask.mode === 'blur' && (
-                                <div className="space-y-1">
-                                  <div className="flex justify-between text-[10px] text-zinc-400">
-                                    <span>블러 강도</span>
-                                    <span className="font-mono">
-                                      {mask.blurPx ?? 24}px
-                                    </span>
-                                  </div>
-                                  <Slider
-                                    value={[mask.blurPx ?? 24]}
-                                    min={4}
-                                    max={64}
-                                    step={2}
-                                    onValueChange={(val) => {
-                                      const v = Array.isArray(val) ? val[0] : (val as number)
-                                      setVideoClips((prev) =>
-                                        prev.map((c) =>
-                                          c.id === selectedVideoClip.id
-                                            ? {
-                                                ...c,
-                                                masks: (c.masks ?? []).map((m) =>
-                                                  m.id === mask.id
-                                                    ? { ...m, blurPx: v }
-                                                    : m,
-                                                ),
-                                              }
-                                            : c,
-                                        ),
+                                <div className="space-y-2">
+                                  <div className="grid grid-cols-2 gap-1">
+                                    {(
+                                      [
+                                        { invert: false, label: '안쪽 흐리기' },
+                                        { invert: true, label: '바깥 흐리기' },
+                                      ] as const
+                                    ).map((opt) => {
+                                      const active =
+                                        Boolean(mask.invert) === opt.invert
+                                      return (
+                                        <Button
+                                          key={`mask-invert-${opt.invert ? 'out' : 'in'}`}
+                                          type="button"
+                                          size="xs"
+                                          variant={active ? 'default' : 'outline'}
+                                          className={`h-6 px-1.5 text-[10px] ${
+                                            active
+                                              ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                                              : 'border-zinc-700 text-zinc-300'
+                                          }`}
+                                          onClick={() => {
+                                            if (active) return
+                                            pushHistory()
+                                            setVideoClips((prev) =>
+                                              prev.map((c) =>
+                                                c.id === selectedVideoClip.id
+                                                  ? {
+                                                      ...c,
+                                                      masks: (c.masks ?? []).map(
+                                                        (m) =>
+                                                          m.id === mask.id
+                                                            ? {
+                                                                ...m,
+                                                                invert:
+                                                                  opt.invert,
+                                                              }
+                                                            : m,
+                                                      ),
+                                                    }
+                                                  : c,
+                                              ),
+                                            )
+                                          }}
+                                        >
+                                          {opt.label}
+                                        </Button>
                                       )
-                                    }}
-                                  />
+                                    })}
+                                  </div>
+                                  <div className="space-y-1">
+                                    <div className="flex justify-between text-[10px] text-zinc-400">
+                                      <span>블러 강도</span>
+                                      <span className="font-mono">
+                                        {mask.blurPx ?? 24}px
+                                      </span>
+                                    </div>
+                                    <Slider
+                                      value={[mask.blurPx ?? 24]}
+                                      min={4}
+                                      max={64}
+                                      step={2}
+                                      onValueChange={(val) => {
+                                        const v = Array.isArray(val) ? val[0] : (val as number)
+                                        setLastBlurPx(v)
+                                        setVideoClips((prev) =>
+                                          prev.map((c) =>
+                                            c.id === selectedVideoClip.id
+                                              ? {
+                                                  ...c,
+                                                  masks: (c.masks ?? []).map((m) =>
+                                                    m.id === mask.id
+                                                      ? { ...m, blurPx: v }
+                                                      : m,
+                                                  ),
+                                                }
+                                              : c,
+                                          ),
+                                        )
+                                      }}
+                                    />
+                                  </div>
                                 </div>
                               )}
                             </div>
@@ -4349,6 +5761,260 @@ function Editor() {
                     )}
                   </div>
                 )}
+              </div>
+
+              {/* Stage-1 Out-of-Focus / Depth-of-Field effect */}
+              <div className="pt-2 border-t border-zinc-800 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs text-zinc-300 font-medium">
+                    아웃포커싱 (심도 효과)
+                  </Label>
+                  <Switch
+                    checked={Boolean(selectedVideoClip.outOfFocus?.enabled)}
+                    onCheckedChange={(checked) => {
+                      updateSelectedOutOfFocus({ enabled: checked }, true)
+                      if (checked) {
+                        setMaskDrawMode(null)
+                        setFocusEditMode(true)
+                      } else {
+                        setFocusEditMode(false)
+                      }
+                    }}
+                  />
+                </div>
+                {selectedVideoClip.outOfFocus?.enabled &&
+                  (() => {
+                    const oof = {
+                      ...DEFAULT_OUT_OF_FOCUS,
+                      ...selectedVideoClip.outOfFocus,
+                    }
+                    return (
+                      <div className="space-y-2.5 rounded border border-zinc-800 bg-zinc-900/50 p-2.5">
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-zinc-400">
+                            초점 모양
+                          </span>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                { key: 'radial', label: '원형 / 타원' },
+                                { key: 'linear', label: '틸트시프트' },
+                              ] as const
+                            ).map((opt) => {
+                              const active = oof.shape === opt.key
+                              return (
+                                <Button
+                                  key={`oof-shape-${opt.key}`}
+                                  type="button"
+                                  size="xs"
+                                  variant={active ? 'default' : 'outline'}
+                                  className={`h-6 text-[11px] ${
+                                    active
+                                      ? 'bg-cyan-600 hover:bg-cyan-700 text-white'
+                                      : 'border-zinc-700 text-zinc-300'
+                                  }`}
+                                  onClick={() =>
+                                    updateSelectedOutOfFocus(
+                                      { shape: opt.key },
+                                      true,
+                                    )
+                                  }
+                                >
+                                  {opt.label}
+                                </Button>
+                              )
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant={focusEditMode ? 'default' : 'outline'}
+                            className={`flex-1 h-7 text-[11px] ${
+                              focusEditMode
+                                ? 'bg-cyan-600 hover:bg-cyan-700 text-white'
+                                : 'border-zinc-700 text-zinc-200 hover:bg-zinc-800'
+                            }`}
+                            onClick={() => {
+                              if (!focusEditMode) setMaskDrawMode(null)
+                              setFocusEditMode((v) => !v)
+                            }}
+                          >
+                            초점 위치 조정 ({Math.round(oof.centerX * 100)}% ·{' '}
+                            {Math.round(oof.centerY * 100)}%)
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            className="h-7 px-2 text-[11px] border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                            onClick={() =>
+                              updateSelectedOutOfFocus(
+                                { centerX: 0.5, centerY: 0.5 },
+                                true,
+                              )
+                            }
+                          >
+                            중앙
+                          </Button>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] text-zinc-400">
+                            <span>블러 강도</span>
+                            <span className="font-mono">{oof.blurPx}px</span>
+                          </div>
+                          <Slider
+                            min={2}
+                            max={48}
+                            step={1}
+                            value={[oof.blurPx]}
+                            onValueChange={(raw) => {
+                              const val = Array.isArray(raw) ? raw[0] : raw
+                              updateSelectedOutOfFocus({ blurPx: val })
+                            }}
+                          />
+                        </div>
+
+                        {oof.shape === 'radial' ? (
+                          <>
+                            <div className="space-y-1">
+                              <div className="flex justify-between text-[11px] text-zinc-400">
+                                <span>초점 가로 크기</span>
+                                <span className="font-mono">
+                                  {Math.round(oof.radiusX * 100)}%
+                                </span>
+                              </div>
+                              <Slider
+                                min={0.05}
+                                max={0.85}
+                                step={0.01}
+                                value={[oof.radiusX]}
+                                onValueChange={(raw) => {
+                                  const val = Array.isArray(raw) ? raw[0] : raw
+                                  updateSelectedOutOfFocus({ radiusX: val })
+                                }}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex justify-between text-[11px] text-zinc-400">
+                                <span>초점 세로 크기</span>
+                                <span className="font-mono">
+                                  {Math.round(oof.radiusY * 100)}%
+                                </span>
+                              </div>
+                              <Slider
+                                min={0.05}
+                                max={0.85}
+                                step={0.01}
+                                value={[oof.radiusY]}
+                                onValueChange={(raw) => {
+                                  const val = Array.isArray(raw) ? raw[0] : raw
+                                  updateSelectedOutOfFocus({ radiusY: val })
+                                }}
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[11px] text-zinc-400">
+                              <span>초점 폭</span>
+                              <span className="font-mono">
+                                {Math.round(oof.radiusY * 100)}%
+                              </span>
+                            </div>
+                            <Slider
+                              min={0.05}
+                              max={0.6}
+                              step={0.01}
+                              value={[Math.min(0.6, oof.radiusY)]}
+                              onValueChange={(raw) => {
+                                const val = Array.isArray(raw) ? raw[0] : raw
+                                updateSelectedOutOfFocus({ radiusY: val })
+                              }}
+                            />
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] text-zinc-400">
+                            <span>경계 부드러움</span>
+                            <span className="font-mono">
+                              {Math.round(oof.feather * 100)}%
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.05}
+                            max={0.6}
+                            step={0.01}
+                            value={[oof.feather]}
+                            onValueChange={(raw) => {
+                              const val = Array.isArray(raw) ? raw[0] : raw
+                              updateSelectedOutOfFocus({ feather: val })
+                            }}
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] text-zinc-400">
+                            <span>각도</span>
+                            <span className="font-mono">{oof.rotationDeg}°</span>
+                          </div>
+                          <Slider
+                            min={-90}
+                            max={90}
+                            step={1}
+                            value={[oof.rotationDeg]}
+                            onValueChange={(raw) => {
+                              const val = Array.isArray(raw) ? raw[0] : raw
+                              updateSelectedOutOfFocus({ rotationDeg: val })
+                            }}
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] text-zinc-400">
+                            <span>렌즈 비네팅</span>
+                            <span className="font-mono">
+                              {Math.round(oof.vignette * 100)}%
+                            </span>
+                          </div>
+                          <Slider
+                            min={0}
+                            max={0.6}
+                            step={0.02}
+                            value={[oof.vignette]}
+                            onValueChange={(raw) => {
+                              const val = Array.isArray(raw) ? raw[0] : raw
+                              updateSelectedOutOfFocus({ vignette: val })
+                            }}
+                          />
+                        </div>
+
+                        {videoClips.length > 1 && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            className="w-full h-7 text-[11px] border-cyan-700/60 text-cyan-300 hover:bg-cyan-950/40"
+                            onClick={() => {
+                              pushHistory()
+                              setVideoClips((prev) =>
+                                prev.map((c) => ({
+                                  ...c,
+                                  outOfFocus: { ...oof },
+                                })),
+                              )
+                            }}
+                          >
+                            전체 영상 클립에 동일 적용
+                          </Button>
+                        )}
+                      </div>
+                    )
+                  })()}
               </div>
             </div>
           )}
@@ -5416,6 +7082,271 @@ function Editor() {
                             })}
                           </div>
                         </div>
+
+                        {(selectedTextClip.transitionEndBehavior ?? 'stay') ===
+                          'fade-out' &&
+                          (() => {
+                            const transDur =
+                              selectedTextClip.transitionDuration ??
+                              DEFAULT_TRANSITION_DURATION
+                            const curFadeStart =
+                              selectedTextClip.fadeOutStart ?? 0
+                            const curFadeDur =
+                              selectedTextClip.fadeOutDuration ?? transDur
+                            const isDefaultFade =
+                              selectedTextClip.fadeOutStart === undefined &&
+                              selectedTextClip.fadeOutDuration === undefined
+                            const maxClipTime = Math.max(
+                              selectedTextClip.duration,
+                              transDur,
+                              0.5,
+                            )
+                            return (
+                              <div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2 space-y-2">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-[11px] font-medium text-zinc-300">
+                                    페이드아웃 타이밍
+                                  </span>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        pushHistory()
+                                        setTextClips((prev) =>
+                                          prev.map((t) =>
+                                            t.id === selectedTextClip.id
+                                              ? {
+                                                  ...t,
+                                                  fadeOutStart: undefined,
+                                                  fadeOutDuration: undefined,
+                                                }
+                                              : t,
+                                          ),
+                                        )
+                                      }}
+                                      className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                        isDefaultFade
+                                          ? 'border-amber-500/70 bg-amber-500/20 text-amber-200'
+                                          : 'border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                      }`}
+                                      title="트랜지션 시작부터 트랜지션 시간만큼 페이드아웃 (기본값)"
+                                    >
+                                      트랜지션 시작(기본)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        pushHistory()
+                                        const nextDur = Number(
+                                          Math.min(
+                                            1,
+                                            Math.max(
+                                              0.2,
+                                              selectedTextClip.duration -
+                                                transDur,
+                                            ),
+                                          ).toFixed(2),
+                                        )
+                                        setTextClips((prev) =>
+                                          prev.map((t) =>
+                                            t.id === selectedTextClip.id
+                                              ? {
+                                                  ...t,
+                                                  fadeOutStart: Number(
+                                                    transDur.toFixed(2),
+                                                  ),
+                                                  fadeOutDuration: nextDur,
+                                                }
+                                              : t,
+                                          ),
+                                        )
+                                      }}
+                                      className="px-1.5 py-0.5 rounded text-[10px] border border-zinc-700 text-zinc-400 hover:text-zinc-200"
+                                      title="트랜지션 종료 직후부터 페이드아웃"
+                                    >
+                                      트랜지션 후
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        pushHistory()
+                                        const nextDur = Number(
+                                          curFadeDur.toFixed(2),
+                                        )
+                                        const nextStart = Number(
+                                          Math.max(
+                                            0,
+                                            selectedTextClip.duration - nextDur,
+                                          ).toFixed(2),
+                                        )
+                                        setTextClips((prev) =>
+                                          prev.map((t) =>
+                                            t.id === selectedTextClip.id
+                                              ? {
+                                                  ...t,
+                                                  fadeOutStart: nextStart,
+                                                  fadeOutDuration: nextDur,
+                                                }
+                                              : t,
+                                          ),
+                                        )
+                                      }}
+                                      className="px-1.5 py-0.5 rounded text-[10px] border border-zinc-700 text-zinc-400 hover:text-zinc-200"
+                                      title="클립 종료 시점에 맞춰 페이드아웃"
+                                    >
+                                      클립 끝
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                                    <span>페이드아웃 시작</span>
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={Math.max(
+                                          selectedTextClip.duration,
+                                          30,
+                                        )}
+                                        step={0.05}
+                                        value={Number(curFadeStart.toFixed(2))}
+                                        onChange={(e) => {
+                                          const raw = Number(e.target.value)
+                                          if (!Number.isFinite(raw)) return
+                                          const val = Math.max(
+                                            0,
+                                            Math.min(
+                                              Math.max(
+                                                selectedTextClip.duration,
+                                                30,
+                                              ),
+                                              raw,
+                                            ),
+                                          )
+                                          setTextClips((prev) =>
+                                            prev.map((t) =>
+                                              t.id === selectedTextClip.id
+                                                ? { ...t, fadeOutStart: val }
+                                                : t,
+                                            ),
+                                          )
+                                        }}
+                                        className="w-14 h-6 rounded bg-zinc-900 border border-zinc-700 px-1.5 text-right font-mono text-xs text-zinc-100 focus:border-amber-500 focus:outline-none"
+                                      />
+                                      <span className="text-[11px] text-zinc-500">
+                                        초
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <Slider
+                                    min={0}
+                                    max={maxClipTime}
+                                    step={0.05}
+                                    value={[
+                                      Math.min(maxClipTime, curFadeStart),
+                                    ]}
+                                    onValueChange={(raw) => {
+                                      const val = Array.isArray(raw)
+                                        ? raw[0]
+                                        : raw
+                                      setTextClips((prev) =>
+                                        prev.map((t) =>
+                                          t.id === selectedTextClip.id
+                                            ? { ...t, fadeOutStart: val }
+                                            : t,
+                                        ),
+                                      )
+                                    }}
+                                  />
+                                </div>
+
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                                    <span>듀레이션</span>
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        min={0.05}
+                                        max={Math.max(
+                                          selectedTextClip.duration,
+                                          30,
+                                        )}
+                                        step={0.05}
+                                        value={Number(curFadeDur.toFixed(2))}
+                                        onChange={(e) => {
+                                          const raw = Number(e.target.value)
+                                          if (!Number.isFinite(raw)) return
+                                          const val = Math.max(
+                                            0.05,
+                                            Math.min(
+                                              Math.max(
+                                                selectedTextClip.duration,
+                                                30,
+                                              ),
+                                              raw,
+                                            ),
+                                          )
+                                          setTextClips((prev) =>
+                                            prev.map((t) =>
+                                              t.id === selectedTextClip.id
+                                                ? {
+                                                    ...t,
+                                                    fadeOutDuration: val,
+                                                  }
+                                                : t,
+                                            ),
+                                          )
+                                        }}
+                                        className="w-14 h-6 rounded bg-zinc-900 border border-zinc-700 px-1.5 text-right font-mono text-xs text-zinc-100 focus:border-amber-500 focus:outline-none"
+                                      />
+                                      <span className="text-[11px] text-zinc-500">
+                                        초
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <Slider
+                                    min={0.05}
+                                    max={Math.max(
+                                      selectedTextClip.duration,
+                                      transDur,
+                                      3,
+                                    )}
+                                    step={0.05}
+                                    value={[
+                                      Math.min(
+                                        Math.max(
+                                          selectedTextClip.duration,
+                                          transDur,
+                                          3,
+                                        ),
+                                        curFadeDur,
+                                      ),
+                                    ]}
+                                    onValueChange={(raw) => {
+                                      const val = Array.isArray(raw)
+                                        ? raw[0]
+                                        : raw
+                                      setTextClips((prev) =>
+                                        prev.map((t) =>
+                                          t.id === selectedTextClip.id
+                                            ? { ...t, fadeOutDuration: val }
+                                            : t,
+                                        ),
+                                      )
+                                    }}
+                                  />
+                                </div>
+
+                                <p className="text-[10px] font-mono text-zinc-400">
+                                  {curFadeStart.toFixed(2)}초 →{' '}
+                                  {(curFadeStart + curFadeDur).toFixed(2)}초
+                                  구간 페이드아웃
+                                </p>
+                              </div>
+                            )
+                          })()}
                       </div>
                     )}
                   </div>
@@ -5570,6 +7501,8 @@ function Editor() {
       {/* Bottom: Multi-track Timeline */}
       <div data-guide="timeline" className="w-full min-w-0 shrink-0">
         <Timeline
+        collapsed={timelineCollapsed}
+        onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
         playhead={playhead}
         totalDuration={totalDuration}
         pxPerSec={pxPerSec}
@@ -5796,12 +7729,17 @@ function Editor() {
                 <Label className="text-xs text-zinc-300">
                   프로젝트 파일 이름
                 </Label>
-                <Input
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="예: squat-vlog-01"
-                  className="h-8 bg-zinc-900 border-zinc-700 text-xs"
-                />
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    value={newProjectName}
+                    onChange={(e) => setNewProjectName(e.target.value)}
+                    placeholder="예: 261206_kremble"
+                    className="h-8 flex-1 bg-zinc-900 border-zinc-700 text-xs"
+                  />
+                  <span className="shrink-0 font-mono text-xs text-zinc-400">
+                    .json
+                  </span>
+                </div>
               </div>
               <p className="text-[11px] text-zinc-400">
                 폴더를 선택하면 해당 폴더가 작업 폴더로 지정되며, 프로젝트
@@ -5853,6 +7791,7 @@ function Editor() {
         open={guideOpen}
         onClose={() => setGuideOpen(false)}
         onStartNewProject={() => setWelcomeOpen(true)}
+        onStepChange={handleGuideStepChange}
       />
 
       {/* FHD Export Blocking Progress Dialog */}

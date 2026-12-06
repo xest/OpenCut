@@ -5,6 +5,8 @@ import {
   Hash,
   Lock,
   Music,
+  PanelBottomClose,
+  PanelBottomOpen,
   Scissors,
   Space,
   Sparkles,
@@ -95,6 +97,8 @@ interface TimelineProps {
   onToggleCaptionLayerLocked?: (layer: number) => void
   onToggleMusicTrackLocked?: () => void
   audioDb?: [number, number]
+  collapsed?: boolean
+  onToggleCollapse?: () => void
 }
 
 export function Timeline({
@@ -147,6 +151,8 @@ export function Timeline({
   onToggleCaptionLayerLocked,
   onToggleMusicTrackLocked,
   audioDb = [-60, -60],
+  collapsed = false,
+  onToggleCollapse,
 }: TimelineProps) {
   const tracksRef = useRef<HTMLDivElement | null>(null)
   const tracksAreaRef = useRef<HTMLDivElement | null>(null)
@@ -296,19 +302,35 @@ export function Timeline({
       const isSelf = kind === 'text' && t.id === id
       if (isSelf) {
         if (includeSelfTransitionEnd && (t.transition ?? 'none') !== 'none') {
-          targets.push(
-            t.timelineStart +
-              Math.max(0.05, t.transitionDuration ?? DEFAULT_TRANSITION_DURATION),
+          const transDur = Math.max(
+            0.05,
+            t.transitionDuration ?? DEFAULT_TRANSITION_DURATION,
           )
+          targets.push(t.timelineStart + transDur)
+          if (t.transitionEndBehavior === 'fade-out') {
+            targets.push(
+              t.timelineStart +
+                Math.max(0, t.fadeOutStart ?? 0) +
+                Math.max(0.05, t.fadeOutDuration ?? transDur),
+            )
+          }
         }
         continue
       }
       targets.push(t.timelineStart, t.timelineStart + t.duration)
       if ((t.transition ?? 'none') !== 'none') {
-        targets.push(
-          t.timelineStart +
-            Math.max(0.05, t.transitionDuration ?? DEFAULT_TRANSITION_DURATION),
+        const transDur = Math.max(
+          0.05,
+          t.transitionDuration ?? DEFAULT_TRANSITION_DURATION,
         )
+        targets.push(t.timelineStart + transDur)
+        if (t.transitionEndBehavior === 'fade-out') {
+          targets.push(
+            t.timelineStart +
+              Math.max(0, t.fadeOutStart ?? 0) +
+              Math.max(0.05, t.fadeOutDuration ?? transDur),
+          )
+        }
       }
     }
     return targets
@@ -572,6 +594,7 @@ export function Timeline({
   return (
     <div className="flex flex-col w-full min-w-0 overflow-hidden border-t border-zinc-800 bg-zinc-950 select-none">
       {/* Timeline Action Bar */}
+      {!collapsed && (
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-zinc-800/80 bg-zinc-900/70">
         <div className="flex flex-wrap items-center gap-1.5">
           <Button
@@ -584,7 +607,7 @@ export function Timeline({
             title="플레이헤드 기준으로 클립 왼쪽 자르기 (단축키: Q 또는 [)"
           >
             <ArrowLeftToLine className="w-3.5 h-3.5 mr-1 text-sky-400" />
-            왼쪽 자르기
+            왼쪽 제거
           </Button>
           <Button
             type="button"
@@ -596,7 +619,7 @@ export function Timeline({
             title="플레이헤드 기준으로 클립 오른쪽 자르기 (단축키: W 또는 ])"
           >
             <ArrowRightToLine className="w-3.5 h-3.5 mr-1 text-sky-400" />
-            오른쪽 자르기
+            오른쪽 제거
           </Button>
           <Button
             type="button"
@@ -608,7 +631,7 @@ export function Timeline({
             title="플레이헤드 위치에서 클립 분리하기 (단축키: Ctrl+K 또는 S)"
           >
             <Scissors className="w-3.5 h-3.5 mr-1 text-amber-400" />
-            분리하기
+            분리
           </Button>
           {onToggleExtract && (
             <div className="flex items-center gap-1">
@@ -652,22 +675,11 @@ export function Timeline({
             title="모든 비디오 클립 사이의 공백을 한 번에 제거합니다"
           >
             <Space className="w-3.5 h-3.5 mr-1 text-emerald-400" />
-            클립 사이 공백 제거
+            공백 제거
           </Button>
 
           <div className="h-4 w-px bg-zinc-800 mx-1" />
 
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={onAddText}
-            className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-100"
-            title="캡션 추가 (단축키: T)"
-          >
-            <Type className="w-3.5 h-3.5 mr-1 text-violet-400" />
-            캡션 추가
-          </Button>
           {onAddDynamicText && (
             <Button
               type="button"
@@ -678,9 +690,20 @@ export function Timeline({
               title="축소·확대 트랜지션이 적용된 전체화면 텍스트 추가"
             >
               <Sparkles className="w-3.5 h-3.5 mr-1 text-amber-400" />
-              전체화면 텍스트
+              타이틀
             </Button>
           )}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={onAddText}
+            className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-100"
+            title="캡션 추가 (단축키: T)"
+          >
+            <Type className="w-3.5 h-3.5 mr-1 text-violet-400" />
+            캡션
+          </Button>
           {onAddTimerText && (
             <Button
               type="button"
@@ -691,7 +714,7 @@ export function Timeline({
               title="시작 위치부터 00:00.00으로 카운트업되는 타이머 초시계 추가"
             >
               <Timer className="w-3.5 h-3.5 mr-1 text-emerald-400" />
-              타이머 초시계
+              타이머
             </Button>
           )}
           {onAddCounterText && (
@@ -792,15 +815,40 @@ export function Timeline({
           </span>
         </div>
       </div>
+      )}
 
       {/* Scrollable Tracks */}
       <div className="flex w-full min-w-0 overflow-hidden">
         {/* Track Labels */}
         <div className="w-36 shrink-0 border-r border-zinc-800 bg-zinc-900/40 flex flex-col">
-          <div className="h-7 border-b border-zinc-800 px-2 flex items-center text-[10px] font-mono text-zinc-500">
-            {formatTimecode(playhead)}
+          <div className="h-7 border-b border-zinc-800 px-2 flex items-center justify-between gap-1 text-[10px] font-mono text-zinc-500">
+            <span>{formatTimecode(playhead)}</span>
+            {onToggleCollapse && (
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                className="flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-sans text-zinc-300 hover:text-white hover:bg-zinc-800"
+                title={
+                  collapsed
+                    ? '타임라인 펼치기'
+                    : '타임라인 접기 (미리보기 최대화)'
+                }
+              >
+                {collapsed ? (
+                  <>
+                    <PanelBottomOpen className="w-3 h-3" />
+                    <span>펼치기</span>
+                  </>
+                ) : (
+                  <>
+                    <PanelBottomClose className="w-3 h-3" />
+                    <span>접기</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
-          {displayedTextLayers.map((layerIdx) => {
+          {!collapsed && displayedTextLayers.map((layerIdx) => {
             const isHidden = hiddenCaptionLayers.includes(layerIdx)
             const isLocked = lockedCaptionLayers.includes(layerIdx)
             return (
@@ -856,7 +904,9 @@ export function Timeline({
             onClick={() => {
               if (!videoTrackLocked) onToggleTrackSelect?.('video')
             }}
-            className={`h-14 border-b border-zinc-800/70 px-2 flex items-center gap-1.5 text-xs ${
+            className={`h-14 ${
+              collapsed ? '' : 'border-b border-zinc-800/70'
+            } px-2 flex items-center gap-1.5 text-xs ${
               videoTrackLocked
                 ? 'cursor-not-allowed bg-zinc-900/70 text-zinc-400'
                 : 'cursor-pointer hover:bg-zinc-800/40'
@@ -897,6 +947,7 @@ export function Timeline({
             <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
             <span className="truncate">비디오</span>
           </div>
+          {!collapsed && (
           <div
             onClick={() => {
               if (!musicTrackLocked) onToggleTrackSelect?.('music')
@@ -942,6 +993,7 @@ export function Timeline({
             <Music className="w-3 h-3 shrink-0" />
             <span className="truncate">음악</span>
           </div>
+          )}
         </div>
 
         {/* Timeline Canvas Area */}
@@ -1056,7 +1108,7 @@ export function Timeline({
               }}
             >
             {/* Caption Multi-Layer Tracks */}
-            {displayedTextLayers.map((layerIdx) => (
+            {!collapsed && displayedTextLayers.map((layerIdx) => (
               <div
                 key={`text-track-${layerIdx}`}
                 className="relative h-9 border-b border-zinc-800/70 bg-zinc-950/80"
@@ -1344,7 +1396,11 @@ export function Timeline({
             ))}
 
             {/* Video Track */}
-            <div className="relative h-14 border-b border-zinc-800/70 bg-zinc-950">
+            <div
+              className={`relative h-14 ${
+                collapsed ? '' : 'border-b border-zinc-800/70'
+              } bg-zinc-950`}
+            >
               {videoClips.map((clip) => {
                 const isSelected =
                   (selection?.kind === 'video' && selection.id === clip.id) ||
@@ -1482,6 +1538,7 @@ export function Timeline({
             </div>
 
             {/* Music Track (spans total video duration with fade-in/out visualization) */}
+            {!collapsed && (
             <div
               className="relative h-11 bg-zinc-950/90"
               onClick={(e) => {
@@ -1532,6 +1589,7 @@ export function Timeline({
                 </button>
               )}
             </div>
+            )}
 
             {/* Playhead Line */}
             <div
@@ -1544,6 +1602,7 @@ export function Timeline({
         </div>
 
         {/* Premiere-style Pinned Stereo dB Meter */}
+        {!collapsed && (
         <div
           className="w-14 shrink-0 border-l border-zinc-800 bg-zinc-950 px-1.5 py-1.5 flex flex-col items-center justify-between select-none"
           title="실시간 스테레오 오디오 출력 레벨 (Peak dBFS)"
@@ -1608,6 +1667,7 @@ export function Timeline({
               : `${Math.round(Math.max(audioDb[0], audioDb[1]))}`}
           </span>
         </div>
+        )}
       </div>
     </div>
   )

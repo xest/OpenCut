@@ -30,6 +30,14 @@ const AUTOSAVE_KEY = 'latest_project_v1'
 const LAST_WORKSPACE_DIR_KEY = 'workspace-last'
 const LAST_PROJECT_FILE_KEY = 'project-file-last'
 
+/** Format local date as `YYMMDD_kremble` for default project filenames. */
+export function formatDefaultProjectName(date = new Date()): string {
+  const yy = String(date.getFullYear() % 100).padStart(2, '0')
+  const mm = String(date.getMonth() + 1).padStart(2, '0')
+  const dd = String(date.getDate()).padStart(2, '0')
+  return `${yy}${mm}${dd}_kremble`
+}
+
 export function serializeProject(params: {
   aspectRatio: AspectRatio
   playhead: number
@@ -140,9 +148,8 @@ export async function saveProjectWithHandle(
 }> {
   const json = JSON.stringify(project, null, 2)
   const blob = new Blob([json], { type: 'application/json' })
-  const stamp = new Date().toISOString().slice(0, 10)
   const suggestedName =
-    currentFileName || existingHandle?.name || `project-${stamp}.json`
+    currentFileName || existingHandle?.name || `${formatDefaultProjectName()}.json`
 
   const win = window as Window & {
     showSaveFilePicker?: (opts?: unknown) => Promise<FileSystemFileHandle>
@@ -208,10 +215,9 @@ export async function downloadProjectJson(
 ): Promise<boolean> {
   const json = JSON.stringify(project, null, 2)
   const blob = new Blob([json], { type: 'application/json' })
-  const stamp = new Date().toISOString().slice(0, 10)
   return saveBlobWithPicker(
     blob,
-    filename ?? `project-${stamp}.json`,
+    filename ?? `${formatDefaultProjectName()}.json`,
     'KrembleCut 프로젝트 파일',
     'application/json',
     ['.json'],

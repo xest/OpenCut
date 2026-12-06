@@ -41,6 +41,33 @@ export interface VideoMaskRegion {
   refSourceTime?: number // source video timestamp (sec) for clean-plate mode
   featherPx?: number // 1080p-relative feather radius (default 14)
   blurPx?: number // 1080p-relative blur radius for blur mode (default 24)
+  invert?: boolean // when true in blur mode, blurs outside the drawn mask region
+}
+
+export interface VideoOutOfFocus {
+  enabled: boolean
+  shape: 'radial' | 'linear' // radial = circle/ellipse focus, linear = tilt-shift focus band
+  centerX: number // 0..1 normalized focus center X
+  centerY: number // 0..1 normalized focus center Y
+  radiusX: number // 0.05..0.85 normalized horizontal focus radius (radial)
+  radiusY: number // 0.05..0.85 normalized vertical focus radius (radial) or half-band width (linear)
+  feather: number // 0.05..0.60 normalized falloff softness
+  rotationDeg: number // -90..90 degrees
+  blurPx: number // 1080p-relative max blur radius (2..48)
+  vignette: number // 0..0.6 subtle optical lens corner darkening
+}
+
+export const DEFAULT_OUT_OF_FOCUS: VideoOutOfFocus = {
+  enabled: false,
+  shape: 'radial',
+  centerX: 0.5,
+  centerY: 0.5,
+  radiusX: 0.28,
+  radiusY: 0.34,
+  feather: 0.28,
+  rotationDeg: 0,
+  blurPx: 16,
+  vignette: 0.12,
 }
 
 export interface VideoClip {
@@ -58,6 +85,7 @@ export interface VideoClip {
   volume: number // 0 to 1
   muted: boolean
   masks?: VideoMaskRegion[]
+  outOfFocus?: VideoOutOfFocus
   removeMusic?: boolean
   removeMusicStrength?: number // 0 to 1, default 0.75
   aiCleanAudioUrl?: string
@@ -125,6 +153,8 @@ export interface TextClip {
   transitionStartPos?: NineGridPosition
   transitionEndPos?: NineGridPosition
   transitionEndBehavior?: 'stay' | 'fade-out'
+  fadeOutStart?: number // seconds from clip start (default 0)
+  fadeOutDuration?: number // seconds (default: transitionDuration ?? DEFAULT_TRANSITION_DURATION)
   transitionAccentColor?: string
 }
 

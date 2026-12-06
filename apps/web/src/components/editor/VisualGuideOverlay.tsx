@@ -65,12 +65,14 @@ interface VisualGuideOverlayProps {
   open: boolean
   onClose: () => void
   onStartNewProject?: () => void
+  onStepChange?: (target: string) => void
 }
 
 export function VisualGuideOverlay({
   open,
   onClose,
   onStartNewProject,
+  onStepChange,
 }: VisualGuideOverlayProps) {
   const [stepIdx, setStepIdx] = useState(0)
   const [rect, setRect] = useState<DOMRect | null>(null)
@@ -84,6 +86,7 @@ export function VisualGuideOverlay({
 
   useEffect(() => {
     if (!open || !step) return
+    onStepChange?.(step.target)
     const updateRect = () => {
       const el = document.querySelector<HTMLElement>(
         `[data-guide="${step.target}"]`,
@@ -91,9 +94,13 @@ export function VisualGuideOverlay({
       setRect(el ? el.getBoundingClientRect() : null)
     }
     updateRect()
+    const raf = requestAnimationFrame(updateRect)
     window.addEventListener('resize', updateRect)
-    return () => window.removeEventListener('resize', updateRect)
-  }, [open, step])
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('resize', updateRect)
+    }
+  }, [open, step, onStepChange])
 
   if (!open || !step) return null
 

@@ -471,13 +471,14 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
   })
 
   let encoderError: Error | null = null
+  let videoCodecReclaimed = false
+  let videoReclaimCount = 0
+  let notifyEncoderStateChange: (() => void) | null = null
 
-  const videoEncoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-    error: (err) => {
-      encoderError = err instanceof Error ? err : new Error(String(err))
-    },
-  })
+  const isInactivityReclaimError = (err: unknown): boolean => {
+    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase()
+    return msg.includes('reclaimed') || msg.includes('inactivity')
+  }
 
   const baseConfig: VideoEncoderConfig = {
     codec: 'avc1.64002a',
@@ -530,22 +531,31 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
     }
   }
 
-  videoEncoder.configure(chosenConfig)
-
+  let videoEncoder: VideoEncoder | null = null
   let audioEncoder: AudioEncoder | null = null
-  if (hasAudio && mixedAudio) {
-    audioEncoder = new AudioEncoder({
-      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+
+  const closeIfOpen = (
+    enc: { state: CodecState; close: () => void } | null,
+  ) => {
+    if (enc && enc.state !== 'closed') {
+      enc.close()
+    }
+  }
+
+  const createConfiguredVideoEncoder = (): VideoEncoder => {
+    const enc = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
       error: (err) => {
-        encoderError = err instanceof Error ? err : new Error(String(err))
+        if (isInactivityReclaimError(err) && videoReclaimCount < 5) {
+          videoCodecReclaimed = true
+        } else {
+          encoderError = err instanceof Error ? err : new Error(String(err))
+        }
+        notifyEncoderStateChange?.()
       },
     })
-    audioEncoder.configure({
-      codec: 'mp4a.40.2',
-      numberOfChannels: 2,
-      sampleRate: 48000,
-      bitrate: 192_000,
-    })
+    enc.configure(chosenConfig)
+    return enc
   }
 
   const hiddenLayerSet = new Set(hiddenCaptionLayers)
@@ -628,22 +638,62 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
     throw new Error('Canvas 2D 컨텍스트를 생성할 수 없습니다.')
   }
 
-  const waitForEncoderDrain = () =>
+  const waitForCodecDrain = (
+    enc: {
+      encodeQueueSize: number
+      state: string
+      addEventListener: (type: 'dequeue', listener: () => void) => void
+      removeEventListener: (type: 'dequeue', listener: () => void) => void
+    },
+    targetQueueSize: number,
+    isReclaimed: () => boolean,
+  ) =>
     new Promise<void>((resolve, reject) => {
       if (signal?.aborted) {
         reject(new DOMException('Export aborted', 'AbortError'))
         return
       }
-      if (videoEncoder.encodeQueueSize <= 20) {
+      if (encoderError) {
+        reject(encoderError)
+        return
+      }
+      if (
+        enc.encodeQueueSize <= targetQueueSize ||
+        enc.state === 'closed' ||
+        isReclaimed()
+      ) {
         resolve()
         return
       }
       const cleanup = () => {
-        videoEncoder.removeEventListener('dequeue', onDequeue)
+        if (notifyEncoderStateChange === onStateChange) {
+          notifyEncoderStateChange = null
+        }
+        enc.removeEventListener('dequeue', onDequeue)
         signal?.removeEventListener('abort', onAbort)
       }
       const onDequeue = () => {
-        if (videoEncoder.encodeQueueSize <= 20) {
+        if (encoderError) {
+          cleanup()
+          reject(encoderError)
+          return
+        }
+        if (
+          enc.encodeQueueSize <= targetQueueSize ||
+          enc.state === 'closed' ||
+          isReclaimed()
+        ) {
+          cleanup()
+          resolve()
+        }
+      }
+      const onStateChange = () => {
+        if (encoderError) {
+          cleanup()
+          reject(encoderError)
+          return
+        }
+        if (enc.state === 'closed' || isReclaimed()) {
           cleanup()
           resolve()
         }
@@ -652,7 +702,8 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
         cleanup()
         reject(new DOMException('Export aborted', 'AbortError'))
       }
-      videoEncoder.addEventListener('dequeue', onDequeue)
+      notifyEncoderStateChange = onStateChange
+      enc.addEventListener('dequeue', onDequeue)
       signal?.addEventListener('abort', onAbort, { once: true })
     })
 
@@ -793,6 +844,7 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
 
     const frameDurationUs = Math.round(1_000_000 / fps)
     let currentClipId: string | null = null
+    videoEncoder = createConfiguredVideoEncoder()
     onProgress?.(0.08, `FHD ${aspectRatio} 인코딩 시작 (0/${totalFrames} 프레임)`)
 
     for (let f = 0; f < totalFrames; f++) {
@@ -877,11 +929,33 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
           timestamp: f * frameDurationUs,
           duration: frameDurationUs,
         })
-        if (videoEncoder.state === 'closed') {
+        if (encoderError) {
           frame.close()
-          throw encoderError ?? new Error('VideoEncoder가 예기치 않게 종료되었습니다.')
+          throw encoderError
         }
-        videoEncoder.encode(frame, { keyFrame: isClipCut || f % (fps * 2) === 0 })
+        let forceKeyFrame = false
+        if (
+          !videoEncoder ||
+          videoCodecReclaimed ||
+          videoEncoder.state === 'closed'
+        ) {
+          if (videoCodecReclaimed && videoReclaimCount < 5) {
+            videoReclaimCount += 1
+            videoCodecReclaimed = false
+            closeIfOpen(videoEncoder)
+            videoEncoder = createConfiguredVideoEncoder()
+            forceKeyFrame = true
+          } else {
+            frame.close()
+            throw (
+              encoderError ??
+              new Error('VideoEncoder가 예기치 않게 종료되었습니다.')
+            )
+          }
+        }
+        videoEncoder.encode(frame, {
+          keyFrame: forceKeyFrame || isClipCut || f % (fps * 2) === 0,
+        })
         frame.close()
       } finally {
         capturedFrame?.close()
@@ -901,8 +975,13 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
       }
 
       // Event-driven backpressure with zero timer clamp overhead
-      if (videoEncoder.encodeQueueSize > 24) {
-        await waitForEncoderDrain()
+      if (
+        videoEncoder &&
+        videoEncoder.encodeQueueSize > 24 &&
+        !videoCodecReclaimed &&
+        !encoderError
+      ) {
+        await waitForCodecDrain(videoEncoder, 20, () => videoCodecReclaimed)
       }
 
       if (f === 0 || f % 5 === 0 || f === totalFrames - 1) {
@@ -914,8 +993,36 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
       }
     }
 
-    if (audioEncoder && mixedAudio) {
+    if (encoderError) throw encoderError
+    if (videoEncoder && videoEncoder.state !== 'closed') {
+      await videoEncoder.flush()
+      closeIfOpen(videoEncoder)
+    }
+    videoEncoder = null
+
+    clearSeekQueue()
+    for (const pool of videoPools.values()) {
+      disposePool(pool)
+    }
+    videoPools.clear()
+    poolLastSourceTime.clear()
+
+    if (hasAudio && mixedAudio) {
       onProgress?.(0.9, '오디오 인코딩 중...')
+      audioEncoder = new AudioEncoder({
+        output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+        error: (err) => {
+          encoderError = err instanceof Error ? err : new Error(String(err))
+          notifyEncoderStateChange?.()
+        },
+      })
+      audioEncoder.configure({
+        codec: 'mp4a.40.2',
+        numberOfChannels: 2,
+        sampleRate: 48000,
+        bitrate: 192_000,
+      })
+
       const chunkSize = 1024
       const left = mixedAudio.getChannelData(0)
       const right =
@@ -925,6 +1032,13 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
       for (let offset = 0; offset < totalSamples; offset += chunkSize) {
         if (signal?.aborted) {
           throw new DOMException('Export aborted', 'AbortError')
+        }
+        if (encoderError) throw encoderError
+        if (audioEncoder.state === 'closed') {
+          throw (
+            encoderError ??
+            new Error('AudioEncoder가 예기치 않게 종료되었습니다.')
+          )
         }
         const frames = Math.min(chunkSize, totalSamples - offset)
         const planar = new Float32Array(frames * 2)
@@ -941,36 +1055,35 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
         })
         audioEncoder.encode(audioData)
         audioData.close()
-        if (audioEncoder.encodeQueueSize > 32) {
-          await new Promise((r) => setTimeout(r, 2))
+        if (audioEncoder.encodeQueueSize > 32 && !encoderError) {
+          await waitForCodecDrain(audioEncoder, 24, () => false)
         }
       }
+
+      if (encoderError) throw encoderError
+      if (audioEncoder.state !== 'closed') {
+        await audioEncoder.flush()
+        closeIfOpen(audioEncoder)
+      }
+      audioEncoder = null
     }
 
     onProgress?.(0.96, 'MP4 파일 마무리 중...')
-    if (videoEncoder.state === 'closed') {
-      throw encoderError ?? new Error('VideoEncoder가 예기치 않게 종료되었습니다.')
-    }
-    await videoEncoder.flush()
-    if (audioEncoder && audioEncoder.state !== 'closed') {
-      await audioEncoder.flush()
-    }
+    if (encoderError) throw encoderError
     muxer.finalize()
 
     const { buffer } = muxer.target
     onProgress?.(1, '완료!')
     return new Blob([buffer], { type: 'video/mp4' })
   } finally {
+    notifyEncoderStateChange = null
     clearSeekQueue()
-    if (videoEncoder.state !== 'closed') {
-      videoEncoder.close()
-    }
-    if (audioEncoder && audioEncoder.state !== 'closed') {
-      audioEncoder.close()
-    }
+    closeIfOpen(videoEncoder)
+    closeIfOpen(audioEncoder)
     for (const pool of videoPools.values()) {
       disposePool(pool)
     }
+    videoPools.clear()
     poolLastSourceTime.clear()
     hiddenHost.remove()
   }

@@ -3,6 +3,7 @@ import {
   computeTextTransitionState,
   formatNumberCounterText,
   formatStopwatchTime,
+  normalizeOutOfFocus,
 } from './render'
 import {
   TIMELINE_ZOOM_LEVELS,
@@ -21,7 +22,12 @@ import {
   trimClipLeft,
   trimClipRight,
 } from './timelineOps'
-import type { MusicClip, TextClip, VideoClip } from './types'
+import {
+  DEFAULT_OUT_OF_FOCUS,
+  type MusicClip,
+  type TextClip,
+  type VideoClip,
+} from './types'
 
 function makeClip(overrides: Partial<VideoClip> = {}): VideoClip {
   return {
@@ -446,5 +452,167 @@ describe('timelineOps', () => {
     expect(formatCounterDisplayText('{n}/5', 2)).toBe('2/5')
     expect(formatCounterDisplayText('REP 0', 7)).toBe('REP 7')
     expect(formatCounterDisplayText('', 4)).toBe('4')
+  })
+
+  it('supports custom fadeOutStart and fadeOutDuration across transition start, mid, and post', () => {
+    // 1. Default omitted values match 0 -> transitionDuration
+    const defMid = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      elapsed: 1,
+    })
+    expect(defMid.alpha).toBeCloseTo(0.5)
+
+    // 2. Mid-transition fade-out (start at 1s, duration 1.5s -> ends at 2.5s)
+    const midBefore = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      fadeOutStart: 1,
+      fadeOutDuration: 1.5,
+      elapsed: 0.5,
+    })
+    const midHalf = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      fadeOutStart: 1,
+      fadeOutDuration: 1.5,
+      elapsed: 1.75,
+    })
+    const midEnd = computeTextTransitionState({
+      transition: 'shrink',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      fadeOutStart: 1,
+      fadeOutDuration: 1.5,
+      elapsed: 2.5,
+    })
+    expect(midBefore.alpha).toBe(1)
+    expect(midHalf.alpha).toBeCloseTo(0.5)
+    expect(midEnd.alpha).toBe(0)
+
+    // 3. Post-transition fade-out (trans dur 2s, fade start 4s, fade dur 1s -> ends at 5s)
+    const postDuringTrans = computeTextTransitionState({
+      transition: 'typewriter',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      fadeOutStart: 4,
+      fadeOutDuration: 1,
+      elapsed: 2.0,
+    })
+    const postHold = computeTextTransitionState({
+      transition: 'typewriter',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      fadeOutStart: 4,
+      fadeOutDuration: 1,
+      elapsed: 3.5,
+    })
+    const postFadeHalf = computeTextTransitionState({
+      transition: 'typewriter',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      fadeOutStart: 4,
+      fadeOutDuration: 1,
+      elapsed: 4.5,
+    })
+    const postFadeEnd = computeTextTransitionState({
+      transition: 'typewriter',
+      transitionDuration: 2,
+      transitionEndBehavior: 'fade-out',
+      fadeOutStart: 4,
+      fadeOutDuration: 1,
+      elapsed: 5.0,
+    })
+    expect(postDuringTrans.revealProgress).toBe(1)
+    expect(postDuringTrans.alpha).toBe(1)
+    expect(postHold.alpha).toBe(1)
+    expect(postFadeHalf.alpha).toBeCloseTo(0.5)
+    expect(postFadeEnd.alpha).toBe(0)
+  })
+})
+
+describe('normalizeOutOfFocus', () => {
+  it('applies defaults and clamps out-of-range values', () => {
+    expect(normalizeOutOfFocus(undefined)).toEqual(DEFAULT_OUT_OF_FOCUS)
+
+    const clamped = normalizeOutOfFocus({
+      enabled: true,
+      shape: 'unknown' as 'radial',
+      centerX: -0.4,
+      centerY: 1.8,
+      radiusX: 0.01,
+      radiusY: 1.5,
+      feather: 0.99,
+      rotationDeg: -140,
+      blurPx: 120,
+      vignette: 0.9,
+    })
+
+    expect(clamped).toEqual({
+      enabled: true,
+      shape: 'radial',
+      centerX: 0,
+      centerY: 1,
+      radiusX: 0.05,
+      radiusY: 0.85,
+      feather: 0.6,
+      rotationDeg: -90,
+      blurPx: 64,
+      vignette: 0.6,
+    })
+
+    expect(normalizeOutOfFocus({ enabled: true, shape: 'linear' }).shape).toBe(
+      'linear',
+    )
+  })
+})
+
+describe('splitClipAtTime outOfFocus and inverted masks', () => {
+  it('preserves outOfFocus and inverted blur masks on both split clips', () => {
+    const outOfFocus = {
+      ...DEFAULT_OUT_OF_FOCUS,
+      enabled: true,
+      shape: 'linear' as const,
+      centerY: 0.42,
+      blurPx: 22,
+    }
+    const masks = [
+      {
+        id: 'm1',
+        mode: 'blur' as const,
+        invert: true,
+        featherPx: 18,
+        blurPx: 28,
+        points: [
+          { x: 0.3, y: 0.3 },
+          { x: 0.7, y: 0.3 },
+          { x: 0.7, y: 0.7 },
+        ],
+      },
+    ]
+    const clip = makeClip({
+      id: 'c1',
+      timelineStart: 0,
+      duration: 10,
+      outOfFocus,
+      masks,
+    })
+    let seq = 0
+    const { clips, rightId } = splitClipAtTime(
+      [clip],
+      'c1',
+      4,
+      () => `c${++seq + 1}`,
+    )
+
+    expect(rightId).toBe('c2')
+    expect(clips).toHaveLength(2)
+    expect(clips[0].outOfFocus).toEqual(outOfFocus)
+    expect(clips[1].outOfFocus).toEqual(outOfFocus)
+    expect(clips[0].masks).toEqual(masks)
+    expect(clips[1].masks).toEqual(masks)
   })
 })
