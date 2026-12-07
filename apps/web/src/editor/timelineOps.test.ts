@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { computeProjectSignature } from './projectStorage'
 import {
   computeTextTransitionState,
   computeVideoDrawTransform,
@@ -719,5 +720,52 @@ describe('resolveTimerElapsedSec', () => {
     expect(formatStopwatchTime(resolveTimerElapsedSec(zeroCap, 8))).toBe(
       '00:00.00',
     )
+  })
+})
+
+describe('computeProjectSignature', () => {
+  it('ignores transient AI audio URLs and detects content/ratio changes', () => {
+    const baseClip = makeClip({
+      id: 'c1',
+      duration: 6,
+      aiCleanAudioUrl: 'blob:first',
+      useAiCleanAudio: true,
+    })
+    const sameContent = makeClip({
+      id: 'c1',
+      duration: 6,
+      aiCleanAudioUrl: 'blob:second',
+      useAiCleanAudio: false,
+    })
+
+    const sig1 = computeProjectSignature({
+      aspectRatio: '16:9',
+      videoClips: [baseClip],
+      textClips: [],
+      musicClip: null,
+    })
+    const sig2 = computeProjectSignature({
+      aspectRatio: '16:9',
+      videoClips: [sameContent],
+      textClips: [],
+      musicClip: null,
+    })
+    expect(sig1).toBe(sig2)
+
+    const sigEditedClip = computeProjectSignature({
+      aspectRatio: '16:9',
+      videoClips: [{ ...baseClip, duration: 8 }],
+      textClips: [],
+      musicClip: null,
+    })
+    expect(sigEditedClip).not.toBe(sig1)
+
+    const sigRatioChanged = computeProjectSignature({
+      aspectRatio: '9:16',
+      videoClips: [baseClip],
+      textClips: [],
+      musicClip: null,
+    })
+    expect(sigRatioChanged).not.toBe(sig1)
   })
 })

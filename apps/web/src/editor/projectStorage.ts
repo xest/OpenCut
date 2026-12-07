@@ -38,6 +38,22 @@ export function formatDefaultProjectName(date = new Date()): string {
   return `${yy}${mm}${dd}_kremble`
 }
 
+export function computeProjectSignature(params: {
+  aspectRatio: AspectRatio
+  videoClips: VideoClip[]
+  textClips: TextClip[]
+  musicClip: MusicClip | null
+}): string {
+  return JSON.stringify({
+    aspectRatio: params.aspectRatio,
+    videoClips: params.videoClips.map(
+      ({ aiCleanAudioUrl: _u, useAiCleanAudio: _use, ...rest }) => rest,
+    ),
+    textClips: params.textClips,
+    musicClip: params.musicClip,
+  })
+}
+
 export function serializeProject(params: {
   aspectRatio: AspectRatio
   playhead: number

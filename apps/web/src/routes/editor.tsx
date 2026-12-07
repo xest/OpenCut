@@ -59,6 +59,7 @@ import {
 import { exportFhdMp4Dual } from '#/editor/exporter'
 import {
   clearAutosaveProject,
+  computeProjectSignature,
   computeRelativePath,
   formatDefaultProjectName,
   loadLastWorkspaceStartIn,
@@ -351,6 +352,14 @@ function Editor() {
     alsoWithoutBgm: false,
   })
   const exportAbortRef = useRef<AbortController | null>(null)
+  const [savedSignature, setSavedSignature] = useState<string | null>(null)
+  const [unsavedConfirm, setUnsavedConfirm] = useState<{
+    title: string
+    description: string
+    proceedLabel: string
+    onProceed: () => unknown
+  } | null>(null)
+  const [unsavedSaving, setUnsavedSaving] = useState(false)
 
   const previewStageRef = useRef<HTMLDivElement | null>(null)
   const previewDragRef = useRef<{
@@ -819,11 +828,59 @@ function Editor() {
     }
   }, [activeVideoClip, playhead, isPlaying, playbackRate])
 
-  // Set window title and open onboarding dialog on initial mount (autosave disabled)
+  const projectContentSignature = useMemo(
+    () =>
+      computeProjectSignature({
+        aspectRatio,
+        videoClips,
+        textClips,
+        musicClip,
+      }),
+    [aspectRatio, videoClips, textClips, musicClip],
+  )
+  const hasProjectContent =
+    videoClips.length > 0 || textClips.length > 0 || musicClip !== null
+  const hasUnsavedChanges =
+    savedSignature === null
+      ? hasProjectContent
+      : projectContentSignature !== savedSignature
+
+  const runWithUnsavedGuard = useCallback(
+    (opts: {
+      title: string
+      description: string
+      proceedLabel: string
+      onProceed: () => unknown
+    }) => {
+      if (!hasUnsavedChanges) {
+        void opts.onProceed()
+        return
+      }
+      setUnsavedConfirm(opts)
+    },
+    [hasUnsavedChanges],
+  )
+
+  // Open onboarding dialog on initial mount
   useEffect(() => {
-    document.title = 'KrembleCut'
     setWelcomeOpen(true)
   }, [])
+
+  // Reflect unsaved status in document title
+  useEffect(() => {
+    document.title = `${hasUnsavedChanges ? '* ' : ''}${projectFileName ? `${projectFileName} - ` : ''}KrembleCut`
+  }, [hasUnsavedChanges, projectFileName])
+
+  // Prompt confirmation before closing/reloading browser tab with unsaved changes
+  useEffect(() => {
+    if (!hasUnsavedChanges) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [hasUnsavedChanges])
 
   const applyRestoredProject = useCallback(
     (project: ProjectFileV1, fileMap: Map<string, File>, allowPartial = false) => {
@@ -876,16 +933,25 @@ function Editor() {
       }
 
       const validAssetIds = new Set(Object.keys(nextAssets))
-      setAspectRatio(project.aspectRatio)
-      setAssets(nextAssets)
-      setVideoClips(
-        project.videoClips.filter((c) => validAssetIds.has(c.assetId)),
+      const nextVideoClips = project.videoClips.filter((c) =>
+        validAssetIds.has(c.assetId),
       )
-      setTextClips(project.textClips)
-      setMusicClip(
+      const nextMusicClip =
         project.musicClip && validAssetIds.has(project.musicClip.assetId)
           ? project.musicClip
-          : null,
+          : null
+      setAspectRatio(project.aspectRatio)
+      setAssets(nextAssets)
+      setVideoClips(nextVideoClips)
+      setTextClips(project.textClips)
+      setMusicClip(nextMusicClip)
+      setSavedSignature(
+        computeProjectSignature({
+          aspectRatio: project.aspectRatio,
+          videoClips: nextVideoClips,
+          textClips: project.textClips,
+          musicClip: nextMusicClip,
+        }),
       )
       setPlayhead(project.playhead ?? 0)
       setPlaybackRate(1)
@@ -900,7 +966,7 @@ function Editor() {
     [assets],
   )
 
-  const handleStartNewProject = useCallback(async () => {
+  const executeStartNewProject = useCallback(async () => {
     const baseName =
       newProjectName.trim().replace(/\.json$/i, '').trim() ||
       formatDefaultProjectName()
@@ -981,6 +1047,14 @@ function Editor() {
     setVideoClips([])
     setTextClips([])
     setMusicClip(null)
+    setSavedSignature(
+      computeProjectSignature({
+        aspectRatio,
+        videoClips: [],
+        textClips: [],
+        musicClip: null,
+      }),
+    )
     setSelection(null)
     setMultiSelection({ videoIds: [], textIds: [] })
     setPlayhead(0)
@@ -992,8 +1066,18 @@ function Editor() {
     setWelcomeOpen(false)
   }, [newProjectName, aspectRatio, getPickerStartIn])
 
+  const handleStartNewProject = useCallback(() => {
+    runWithUnsavedGuard({
+      title: '새 프로젝트를 시작할까요?',
+      description:
+        '현재 프로젝트에 저장하지 않은 변경 사항이 있습니다. 새 프로젝트를 시작하면 현재 작업 내용이 사라집니다.',
+      proceedLabel: '새 프로젝트 시작',
+      onProceed: executeStartNewProject,
+    })
+  }, [runWithUnsavedGuard, executeStartNewProject])
+
   const handleSaveProject = useCallback(
-    async (forceSaveAs = false) => {
+    async (forceSaveAs = false): Promise<boolean> => {
       const project = serializeProject({
         aspectRatio,
         playhead,
@@ -1018,6 +1102,10 @@ function Editor() {
           void saveWorkspaceDirHandle(res.handle.name, workspaceDirHandle)
         }
       }
+      if (res.saved) {
+        setSavedSignature(projectContentSignature)
+      }
+      return res.saved
     },
     [
       aspectRatio,
@@ -1028,10 +1116,11 @@ function Editor() {
       musicClip,
       workspaceDirHandle,
       projectFileName,
+      projectContentSignature,
     ],
   )
 
-  const handleOpenProjectWithPicker = useCallback(async () => {
+  const executeOpenProjectWithPicker = useCallback(async () => {
     const win = window as Window & {
       showOpenFilePicker?: (opts?: unknown) => Promise<FileSystemFileHandle[]>
       showDirectoryPicker?: (opts?: {
@@ -1114,6 +1203,16 @@ function Editor() {
     }
     projectInputRef.current?.click()
   }, [workspaceDirHandle, applyRestoredProject, getPickerStartIn])
+
+  const handleOpenProjectWithPicker = useCallback(() => {
+    runWithUnsavedGuard({
+      title: '다른 프로젝트를 불러올까요?',
+      description:
+        '현재 프로젝트에 저장하지 않은 변경 사항이 있습니다. 다른 프로젝트를 불러오면 현재 작업 내용이 대체됩니다.',
+      proceedLabel: '불러오기',
+      onProceed: executeOpenProjectWithPicker,
+    })
+  }, [runWithUnsavedGuard, executeOpenProjectWithPicker])
 
   const handleImportProjectFile = useCallback(
     async (files: FileList | null) => {
@@ -1814,13 +1913,22 @@ function Editor() {
   }
 
   const handleSwitchAspectRatio = (nextRatio: AspectRatio) => {
-    setAspectRatio(nextRatio)
-    setVideoClips((prev) =>
-      prev.map((c) => ({
-        ...c,
-        fitMode: nextRatio === '9:16' ? 'cover' : 'contain',
-      })),
-    )
+    if (nextRatio === aspectRatio) return
+    runWithUnsavedGuard({
+      title: '화면 비율을 변경할까요?',
+      description: `현재 프로젝트에 저장하지 않은 변경 사항이 있습니다. 화면 비율을 ${nextRatio}로 변경하면 모든 비디오 클립의 화면 맞춤(Fit/Cover)이 재조정됩니다.`,
+      proceedLabel: `${nextRatio}로 변경`,
+      onProceed: () => {
+        pushHistory()
+        setAspectRatio(nextRatio)
+        setVideoClips((prev) =>
+          prev.map((c) => ({
+            ...c,
+            fitMode: nextRatio === '9:16' ? 'cover' : 'contain',
+          })),
+        )
+      },
+    })
   }
 
   // Timeline operations
@@ -2598,6 +2706,15 @@ function Editor() {
         e.preventDefault()
         return
       }
+      if (unsavedConfirm) {
+        if (e.key === 'Escape' && !unsavedSaving) {
+          e.preventDefault()
+          setUnsavedConfirm(null)
+        } else {
+          e.preventDefault()
+        }
+        return
+      }
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -2696,8 +2813,10 @@ function Editor() {
         e.preventDefault()
         handleTrimRight()
       } else if (e.key === 's' || e.key === 'S') {
-        if (!mod) {
-          e.preventDefault()
+        e.preventDefault()
+        if (mod) {
+          void handleSaveProject(false)
+        } else {
           handleSplit()
         }
       } else if (e.key === 'e' || e.key === 'E') {
@@ -2805,6 +2924,9 @@ function Editor() {
     commitMaskPoints,
     focusEditMode,
     openExportDialog,
+    unsavedConfirm,
+    unsavedSaving,
+    handleSaveProject,
   ])
 
   const handleExport = async () => {
@@ -3025,7 +3147,16 @@ function Editor() {
                 type="button"
                 size="xs"
                 className="bg-sky-600 hover:bg-sky-700 text-white"
-                onClick={() => applyRestoredProject(pendingProject, new Map(), true)}
+                onClick={() =>
+                  runWithUnsavedGuard({
+                    title: '저장본을 불러올까요?',
+                    description:
+                      '현재 프로젝트에 저장하지 않은 변경 사항이 있습니다. 저장본을 복원하면 현재 작업 내용이 대체됩니다.',
+                    proceedLabel: '복원하기',
+                    onProceed: () =>
+                      applyRestoredProject(pendingProject, new Map(), true),
+                  })
+                }
               >
                 복원하기
               </Button>
@@ -3059,11 +3190,18 @@ function Editor() {
                     variant="outline"
                     className="border-emerald-700/70 text-emerald-300 hover:bg-emerald-950/50"
                     onClick={() =>
-                      applyRestoredProject(
-                        pendingProject,
-                        pendingRelinkMapRef.current,
-                        true,
-                      )
+                      runWithUnsavedGuard({
+                        title: '연결된 파일만으로 프로젝트를 열까요?',
+                        description:
+                          '현재 프로젝트에 저장하지 않은 변경 사항이 있습니다. 프로젝트를 열면 현재 작업 내용이 대체됩니다.',
+                        proceedLabel: '열기',
+                        onProceed: () =>
+                          applyRestoredProject(
+                            pendingProject,
+                            pendingRelinkMapRef.current,
+                            true,
+                          ),
+                      })
                     }
                   >
                     연결된 파일({pendingRelinkCount}개)만으로 열기
@@ -3154,10 +3292,17 @@ function Editor() {
                 size="icon-xs"
                 variant="ghost"
                 onClick={() => void handleSaveProject(false)}
-                className="h-7 w-7 text-zinc-300 hover:text-white"
-                title="저장"
+                className="relative h-7 w-7 text-zinc-300 hover:text-white"
+                title={
+                  hasUnsavedChanges
+                    ? '저장 (미저장 변경 사항 있음 · Ctrl+S)'
+                    : '저장 (Ctrl+S)'
+                }
               >
                 <Save className="w-3.5 h-3.5" />
+                {hasUnsavedChanges && (
+                  <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400" />
+                )}
               </Button>
               <Button
                 type="button"
@@ -3338,9 +3483,16 @@ function Editor() {
               <div className="flex-1 overflow-y-auto p-3 space-y-4">
                 {/* Project Save / Load */}
                 <div data-guide="header-save" className="space-y-2">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                    프로젝트 파일
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                      프로젝트 파일
+                    </p>
+                    {hasUnsavedChanges && (
+                      <span className="rounded bg-amber-500/15 border border-amber-500/40 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                        미저장
+                      </span>
+                    )}
+                  </div>
                   {projectFileName && (
                     <div
                       className="rounded bg-zinc-800/90 border border-zinc-700/70 px-2.5 py-1.5 text-xs font-mono text-zinc-200 truncate"
@@ -8126,6 +8278,78 @@ function Editor() {
         onStartNewProject={() => setWelcomeOpen(true)}
         onStepChange={handleGuideStepChange}
       />
+
+      {/* Unsaved Changes Confirmation Dialog */}
+      <Dialog
+        open={unsavedConfirm !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !unsavedSaving) {
+            setUnsavedConfirm(null)
+          }
+        }}
+      >
+        <DialogContent
+          showCloseButton={!unsavedSaving}
+          className="sm:max-w-[440px] bg-zinc-950 border-zinc-800 text-zinc-100"
+        >
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base text-amber-300">
+              <Save className="w-4 h-4" />
+              {unsavedConfirm?.title ?? '저장하지 않은 변경 사항'}
+            </DialogTitle>
+            <DialogDescription className="text-zinc-400 text-xs leading-relaxed">
+              {unsavedConfirm?.description}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={unsavedSaving}
+              className="border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+              onClick={() => setUnsavedConfirm(null)}
+            >
+              취소
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={unsavedSaving}
+              className="border-amber-600/60 text-amber-300 hover:bg-amber-950/40"
+              onClick={() => {
+                const action = unsavedConfirm?.onProceed
+                setUnsavedConfirm(null)
+                if (action) void action()
+              }}
+            >
+              저장하지 않고 {unsavedConfirm?.proceedLabel ?? '진행'}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={unsavedSaving}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white"
+              onClick={async () => {
+                const action = unsavedConfirm?.onProceed
+                setUnsavedSaving(true)
+                try {
+                  const ok = await handleSaveProject(false)
+                  if (!ok) return
+                  setUnsavedConfirm(null)
+                  if (action) void action()
+                } finally {
+                  setUnsavedSaving(false)
+                }
+              }}
+            >
+              <Save className="w-3.5 h-3.5 mr-1" />
+              {unsavedSaving ? '저장 중...' : '저장 후 진행'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* FHD Export Setup & Blocking Progress Dialog */}
       <Dialog
