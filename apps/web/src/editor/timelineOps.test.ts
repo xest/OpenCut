@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   computeTextTransitionState,
+  computeVideoDrawTransform,
   formatNumberCounterText,
   formatStopwatchTime,
+  normalizeClipRotation,
   normalizeOutOfFocus,
+  resolveTimerElapsedSec,
 } from './render'
 import {
   TIMELINE_ZOOM_LEVELS,
@@ -614,5 +617,107 @@ describe('splitClipAtTime outOfFocus and inverted masks', () => {
     expect(clips[1].outOfFocus).toEqual(outOfFocus)
     expect(clips[0].masks).toEqual(masks)
     expect(clips[1].masks).toEqual(masks)
+  })
+})
+
+describe('video rotation and horizontal flip', () => {
+  it('normalizes clip rotation angles to 0/90/180/270', () => {
+    expect(normalizeClipRotation(undefined)).toBe(0)
+    expect(normalizeClipRotation(0)).toBe(0)
+    expect(normalizeClipRotation(90)).toBe(90)
+    expect(normalizeClipRotation(180)).toBe(180)
+    expect(normalizeClipRotation(270)).toBe(270)
+    expect(normalizeClipRotation(360)).toBe(0)
+    expect(normalizeClipRotation(-90)).toBe(270)
+    expect(normalizeClipRotation(450)).toBe(90)
+  })
+
+  it('swaps effective aspect dimensions on 90/270 rotation and tracks flipHorizontal', () => {
+    const landscapeRotatedContain = computeVideoDrawTransform(
+      1080,
+      1920,
+      1920,
+      1080,
+      {
+        fitMode: 'contain',
+        scale: 1,
+        offsetX: 0,
+        offsetY: 0,
+        rotation: 90,
+        flipHorizontal: true,
+      },
+    )
+    expect(landscapeRotatedContain.rotation).toBe(90)
+    expect(landscapeRotatedContain.flipHorizontal).toBe(true)
+    expect(landscapeRotatedContain.effDrawW).toBe(1080)
+    expect(landscapeRotatedContain.effDrawH).toBe(1920)
+    expect(landscapeRotatedContain.rawDrawW).toBe(1920)
+    expect(landscapeRotatedContain.rawDrawH).toBe(1080)
+
+    const landscapeRotatedCover = computeVideoDrawTransform(
+      1920,
+      1080,
+      1920,
+      1080,
+      {
+        fitMode: 'cover',
+        scale: 1,
+        offsetX: 0,
+        offsetY: 0,
+        rotation: 270,
+        flipHorizontal: false,
+      },
+    )
+    expect(landscapeRotatedCover.rotation).toBe(270)
+    expect(landscapeRotatedCover.flipHorizontal).toBe(false)
+    expect(landscapeRotatedCover.effDrawW).toBe(1920)
+    expect(landscapeRotatedCover.effDrawH).toBeCloseTo((1920 * 1920) / 1080)
+  })
+
+  it('preserves rotation and flipHorizontal across splitClipAtTime', () => {
+    const clip = makeClip({
+      id: 'c1',
+      timelineStart: 0,
+      duration: 8,
+      rotation: 90,
+      flipHorizontal: true,
+    })
+    let seq = 0
+    const { clips, rightId } = splitClipAtTime(
+      [clip],
+      'c1',
+      3,
+      () => `c${++seq + 1}`,
+    )
+    expect(rightId).toBe('c2')
+    expect(clips[0].rotation).toBe(90)
+    expect(clips[0].flipHorizontal).toBe(true)
+    expect(clips[1].rotation).toBe(90)
+    expect(clips[1].flipHorizontal).toBe(true)
+  })
+})
+
+describe('resolveTimerElapsedSec', () => {
+  it('counts until clip end when timerEndSec is unset and holds final value after timerEndSec', () => {
+    const uncapped = { timelineStart: 2 }
+    expect(resolveTimerElapsedSec(uncapped, 1)).toBe(0)
+    expect(resolveTimerElapsedSec(uncapped, 5.5)).toBe(3.5)
+    expect(resolveTimerElapsedSec(uncapped, 20)).toBe(18)
+
+    const capped = { timelineStart: 2, timerEndSec: 10.25 }
+    expect(resolveTimerElapsedSec(capped, 7)).toBe(5)
+    expect(formatStopwatchTime(resolveTimerElapsedSec(capped, 12.25))).toBe(
+      '00:10.25',
+    )
+    expect(resolveTimerElapsedSec(capped, 18)).toBe(10.25)
+    expect(formatStopwatchTime(resolveTimerElapsedSec(capped, 18))).toBe(
+      '00:10.25',
+    )
+
+    const zeroCap = { timelineStart: 2, timerEndSec: 0 }
+    expect(resolveTimerElapsedSec(zeroCap, 8)).toBe(0)
+    expect(formatStopwatchTime(resolveTimerElapsedSec(zeroCap, 8))).toBe(
+      '00:00.00',
+    )
   })
 })

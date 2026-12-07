@@ -26,8 +26,14 @@ export interface ExportOptions {
   videoTrackHidden?: boolean
   hiddenCaptionLayers?: number[]
   musicTrackMuted?: boolean
+  alsoWithoutBgm?: boolean
   onProgress?: (progress: number, status: string) => void
   signal?: AbortSignal
+}
+
+export interface DualExportResult {
+  primary: Blob
+  withoutBgm: Blob | null
 }
 
 async function seekVideo(
@@ -268,6 +274,7 @@ async function renderMixedAudio(
   assets: Record<string, MediaAsset>,
   signal?: AbortSignal,
   onProgress?: (progress: number, status: string) => void,
+  sharedCache?: Map<string, AudioBuffer | null>,
 ): Promise<AudioBuffer | null> {
   if (signal?.aborted) {
     throw new DOMException('Export aborted', 'AbortError')
@@ -284,7 +291,7 @@ async function renderMixedAudio(
   const sampleRate = 48000
   const totalSamples = Math.max(1, Math.ceil(totalDuration * sampleRate))
   const offline = new OfflineAudioContext(2, totalSamples, sampleRate)
-  const decodedCache = new Map<string, AudioBuffer | null>()
+  const decodedCache = sharedCache ?? new Map<string, AudioBuffer | null>()
 
   const uniqueAudioKeys = new Set<string>()
   for (const clip of videoClips) {
@@ -410,7 +417,9 @@ async function renderMixedAudio(
   )
 }
 
-export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
+export async function exportFhdMp4Dual(
+  options: ExportOptions,
+): Promise<DualExportResult> {
   const {
     aspectRatio,
     fps = DEFAULT_FPS,
@@ -421,6 +430,7 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
     videoTrackHidden = false,
     hiddenCaptionLayers = [],
     musicTrackMuted = false,
+    alsoWithoutBgm = false,
     onProgress,
     signal,
   } = options
@@ -439,36 +449,62 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
   const { width, height } = CANVAS_PRESETS[aspectRatio]
   const totalFrames = Math.max(1, Math.ceil(totalDuration * fps))
 
+  const hasActiveBgm = Boolean(
+    !musicTrackMuted && musicClip && musicClip.enabled && musicClip.volume > 0,
+  )
+  const produceWithoutBgm = Boolean(alsoWithoutBgm && hasActiveBgm)
+  const sharedAudioCache = new Map<string, AudioBuffer | null>()
+
   onProgress?.(0.02, '오디오 트랙 믹싱 중...')
-  const mixedAudio = await renderMixedAudio(
+  const mixedAudioPrimary = await renderMixedAudio(
     totalDuration,
     videoClips,
     musicTrackMuted ? null : musicClip,
     assets,
     signal,
     onProgress,
+    sharedAudioCache,
   )
+  const mixedAudioWithoutBgm = produceWithoutBgm
+    ? await renderMixedAudio(
+        totalDuration,
+        videoClips,
+        null,
+        assets,
+        signal,
+        undefined,
+        sharedAudioCache,
+      )
+    : null
 
   if (signal?.aborted) throw new DOMException('Export aborted', 'AbortError')
 
-  const hasAudio = mixedAudio !== null && typeof AudioEncoder !== 'undefined'
+  const canEncodeAudio = typeof AudioEncoder !== 'undefined'
+  const hasPrimaryAudio = mixedAudioPrimary !== null && canEncodeAudio
+  const hasWithoutBgmAudio = mixedAudioWithoutBgm !== null && canEncodeAudio
 
-  const muxer = new Muxer({
-    target: new ArrayBufferTarget(),
-    video: {
-      codec: 'avc',
-      width,
-      height,
-    },
-    audio: hasAudio
-      ? {
-          codec: 'aac',
-          numberOfChannels: 2,
-          sampleRate: 48000,
-        }
-      : undefined,
-    fastStart: 'in-memory',
-  })
+  const createMp4Muxer = (withAudio: boolean) =>
+    new Muxer({
+      target: new ArrayBufferTarget(),
+      video: {
+        codec: 'avc',
+        width,
+        height,
+      },
+      audio: withAudio
+        ? {
+            codec: 'aac',
+            numberOfChannels: 2,
+            sampleRate: 48000,
+          }
+        : undefined,
+      fastStart: 'in-memory',
+    })
+
+  const primaryMuxer = createMp4Muxer(hasPrimaryAudio)
+  const withoutBgmMuxer = produceWithoutBgm
+    ? createMp4Muxer(hasWithoutBgmAudio)
+    : null
 
   let encoderError: Error | null = null
   let videoCodecReclaimed = false
@@ -544,7 +580,10 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
 
   const createConfiguredVideoEncoder = (): VideoEncoder => {
     const enc = new VideoEncoder({
-      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      output: (chunk, meta) => {
+        primaryMuxer.addVideoChunk(chunk, meta)
+        withoutBgmMuxer?.addVideoChunk(chunk, meta)
+      },
       error: (err) => {
         if (isInactivityReclaimError(err) && videoReclaimCount < 5) {
           videoCodecReclaimed = true
@@ -1007,16 +1046,22 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
     videoPools.clear()
     poolLastSourceTime.clear()
 
-    if (hasAudio && mixedAudio) {
-      onProgress?.(0.9, '오디오 인코딩 중...')
-      audioEncoder = new AudioEncoder({
-        output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+    const encodeAudioToMuxer = async (
+      audioBuf: AudioBuffer,
+      targetMuxer: Muxer<ArrayBufferTarget>,
+      progressPct: number,
+      statusLabel: string,
+    ) => {
+      onProgress?.(progressPct, statusLabel)
+      const enc = new AudioEncoder({
+        output: (chunk, meta) => targetMuxer.addAudioChunk(chunk, meta),
         error: (err) => {
           encoderError = err instanceof Error ? err : new Error(String(err))
           notifyEncoderStateChange?.()
         },
       })
-      audioEncoder.configure({
+      audioEncoder = enc
+      enc.configure({
         codec: 'mp4a.40.2',
         numberOfChannels: 2,
         sampleRate: 48000,
@@ -1024,17 +1069,17 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
       })
 
       const chunkSize = 1024
-      const left = mixedAudio.getChannelData(0)
+      const left = audioBuf.getChannelData(0)
       const right =
-        mixedAudio.numberOfChannels > 1 ? mixedAudio.getChannelData(1) : left
-      const totalSamples = mixedAudio.length
+        audioBuf.numberOfChannels > 1 ? audioBuf.getChannelData(1) : left
+      const totalSamples = audioBuf.length
 
       for (let offset = 0; offset < totalSamples; offset += chunkSize) {
         if (signal?.aborted) {
           throw new DOMException('Export aborted', 'AbortError')
         }
         if (encoderError) throw encoderError
-        if (audioEncoder.state === 'closed') {
+        if (enc.state === 'closed') {
           throw (
             encoderError ??
             new Error('AudioEncoder가 예기치 않게 종료되었습니다.')
@@ -1053,28 +1098,51 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
           timestamp: Math.round((offset / 48000) * 1_000_000),
           data: planar,
         })
-        audioEncoder.encode(audioData)
+        enc.encode(audioData)
         audioData.close()
-        if (audioEncoder.encodeQueueSize > 32 && !encoderError) {
-          await waitForCodecDrain(audioEncoder, 24, () => false)
+        if (enc.encodeQueueSize > 32 && !encoderError) {
+          await waitForCodecDrain(enc, 24, () => false)
         }
       }
 
       if (encoderError) throw encoderError
-      if (audioEncoder.state !== 'closed') {
-        await audioEncoder.flush()
-        closeIfOpen(audioEncoder)
+      if (enc.state !== 'closed') {
+        await enc.flush()
+        closeIfOpen(enc)
       }
       audioEncoder = null
     }
 
+    if (hasPrimaryAudio && mixedAudioPrimary) {
+      await encodeAudioToMuxer(
+        mixedAudioPrimary,
+        primaryMuxer,
+        0.9,
+        withoutBgmMuxer ? '오디오 인코딩 중 (BGM 포함)...' : '오디오 인코딩 중...',
+      )
+    }
+
+    if (withoutBgmMuxer && hasWithoutBgmAudio && mixedAudioWithoutBgm) {
+      await encodeAudioToMuxer(
+        mixedAudioWithoutBgm,
+        withoutBgmMuxer,
+        0.93,
+        '오디오 인코딩 중 (BGM 제거 버전)...',
+      )
+    }
+
     onProgress?.(0.96, 'MP4 파일 마무리 중...')
     if (encoderError) throw encoderError
-    muxer.finalize()
+    primaryMuxer.finalize()
+    withoutBgmMuxer?.finalize()
 
-    const { buffer } = muxer.target
     onProgress?.(1, '완료!')
-    return new Blob([buffer], { type: 'video/mp4' })
+    return {
+      primary: new Blob([primaryMuxer.target.buffer], { type: 'video/mp4' }),
+      withoutBgm: withoutBgmMuxer
+        ? new Blob([withoutBgmMuxer.target.buffer], { type: 'video/mp4' })
+        : null,
+    }
   } finally {
     notifyEncoderStateChange = null
     clearSeekQueue()
@@ -1087,4 +1155,9 @@ export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
     poolLastSourceTime.clear()
     hiddenHost.remove()
   }
+}
+
+export async function exportFhdMp4(options: ExportOptions): Promise<Blob> {
+  const res = await exportFhdMp4Dual({ ...options, alsoWithoutBgm: false })
+  return res.primary
 }

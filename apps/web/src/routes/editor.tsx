@@ -6,6 +6,7 @@ import {
   Crosshair,
   Download,
   Film,
+  FlipHorizontal2,
   FolderOpen,
   FolderPlus,
   HelpCircle,
@@ -22,6 +23,7 @@ import {
   Plus,
   RectangleHorizontal,
   RectangleVertical,
+  RotateCw,
   Save,
   Shield,
   SkipBack,
@@ -54,7 +56,7 @@ import {
   remixAiSeparatedAudio,
   separateSpeechWithAi,
 } from '#/editor/aiMusicRemoval'
-import { exportFhdMp4 } from '#/editor/exporter'
+import { exportFhdMp4Dual } from '#/editor/exporter'
 import {
   clearAutosaveProject,
   computeRelativePath,
@@ -75,8 +77,10 @@ import {
 } from '#/editor/projectStorage'
 import {
   drawTextClip,
+  drawVideoFrame,
   drawVideoMasks,
   drawVideoOutOfFocus,
+  formatStopwatchTime,
 } from '#/editor/render'
 import {
   clampTimelineZoom,
@@ -114,6 +118,7 @@ import {
   type VideoClip,
   type VideoMaskRegion,
   type VideoOutOfFocus,
+  type VideoRotation,
 } from '#/editor/types'
 import { useMusicPlayer } from '#/editor/useMusicPlayer'
 
@@ -328,20 +333,22 @@ function Editor() {
   const [thumbnailOpen, setThumbnailOpen] = useState(false)
   const [exportState, setExportState] = useState<{
     open: boolean
+    phase: 'setup' | 'exporting' | 'done'
     active: boolean
     progress: number
     status: string
     targetRatio: AspectRatio | null
     error: string | null
-    offerWithoutBgm: boolean
+    alsoWithoutBgm: boolean
   }>({
     open: false,
+    phase: 'setup',
     active: false,
     progress: 0,
     status: '',
     targetRatio: null,
     error: null,
-    offerWithoutBgm: false,
+    alsoWithoutBgm: false,
   })
   const exportAbortRef = useRef<AbortController | null>(null)
 
@@ -1389,6 +1396,28 @@ function Editor() {
     if (!ctx) return
 
     ctx.clearRect(0, 0, previewW, previewH)
+
+    const hasVideoTransform = Boolean(
+      activeVideoClip &&
+        ((activeVideoClip.rotation ?? 0) !== 0 ||
+          activeVideoClip.flipHorizontal),
+    )
+    if (
+      activeVideoClip &&
+      !videoTrackHidden &&
+      hasVideoTransform &&
+      videoElRef.current
+    ) {
+      ctx.fillStyle = '#000000'
+      ctx.fillRect(0, 0, previewW, previewH)
+      drawVideoFrame(
+        ctx,
+        previewW,
+        previewH,
+        videoElRef.current,
+        activeVideoClip,
+      )
+    }
 
     if (
       activeVideoClip &&
@@ -2538,6 +2567,27 @@ function Editor() {
     setIsPlaying(true)
   }, [isPlaying, totalDuration, playhead, videoClips, assets])
 
+  const openExportDialog = useCallback(
+    (targetRatio: AspectRatio) => {
+      if (videoClips.length === 0 || exportState.active) return
+      setIsPlaying(false)
+      const hasActiveBgm = Boolean(
+        musicClip && musicClip.enabled && !musicTrackMuted && musicClip.volume > 0,
+      )
+      setExportState({
+        open: true,
+        phase: 'setup',
+        active: false,
+        progress: 0,
+        status: '',
+        targetRatio,
+        error: null,
+        alsoWithoutBgm: targetRatio === '9:16' && hasActiveBgm,
+      })
+    },
+    [videoClips.length, exportState.active, musicClip, musicTrackMuted],
+  )
+
   // Keyboard shortcuts (Premiere Pro compatible)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2665,7 +2715,7 @@ function Editor() {
         }
       } else if ((e.key === 'm' || e.key === 'M') && mod) {
         e.preventDefault()
-        void handleExport(aspectRatio)
+        openExportDialog(aspectRatio)
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault()
         handleDeleteSelected()
@@ -2754,35 +2804,29 @@ function Editor() {
     cancelMaskDrawing,
     commitMaskPoints,
     focusEditMode,
+    openExportDialog,
   ])
 
-  const handleExport = async (
-    targetRatio: AspectRatio,
-    opts?: { withoutBgm?: boolean },
-  ) => {
-    const withoutBgm = Boolean(opts?.withoutBgm)
-    if (
-      videoClips.length === 0 ||
-      exportState.active ||
-      (exportState.open && !withoutBgm)
-    ) {
+  const handleExport = async () => {
+    const targetRatio = exportState.targetRatio ?? aspectRatio
+    const alsoWithoutBgm = exportState.alsoWithoutBgm
+    if (videoClips.length === 0 || exportState.active) {
       return
     }
     setIsPlaying(false)
     const controller = new AbortController()
     exportAbortRef.current = controller
 
-    setExportState({
+    setExportState((prev) => ({
+      ...prev,
       open: true,
+      phase: 'exporting',
       active: true,
       progress: 0,
-      status: withoutBgm
-        ? '배경 음악 제거 버전 준비 중...'
-        : '내보내기 준비 중...',
+      status: '내보내기 준비 중...',
       targetRatio,
       error: null,
-      offerWithoutBgm: false,
-    })
+    }))
 
     // If exporting in a ratio different from current preview, adjust fitMode for export
     const exportClips = videoClips.map((c) => ({
@@ -2795,17 +2839,33 @@ function Editor() {
             : ('contain' as const),
     }))
 
+    const saveMp4 = async (fileName: string, blob: Blob): Promise<boolean> => {
+      if (workspaceDirHandle) {
+        const ok = await saveFileInDirectory(workspaceDirHandle, fileName, blob)
+        if (ok) return true
+      }
+      return await saveBlobWithPicker(
+        blob,
+        fileName,
+        'MP4 비디오 파일',
+        'video/mp4',
+        ['.mp4'],
+        projectFileHandleRef.current,
+      )
+    }
+
     try {
-      const blob = await exportFhdMp4({
+      const { primary, withoutBgm } = await exportFhdMp4Dual({
         aspectRatio: targetRatio,
         fps: DEFAULT_FPS,
         videoClips: exportClips,
         textClips,
-        musicClip: withoutBgm ? null : musicClip,
+        musicClip,
         assets,
         videoTrackHidden,
         hiddenCaptionLayers,
-        musicTrackMuted: withoutBgm ? true : musicTrackMuted,
+        musicTrackMuted,
+        alsoWithoutBgm,
         signal: controller.signal,
         onProgress: (progress, status) => {
           if (controller.signal.aborted) return
@@ -2813,62 +2873,53 @@ function Editor() {
         },
       })
 
-      const mp4Name = withoutBgm
-        ? `${projectBaseName}_without_bgm.mp4`
-        : `${projectBaseName}.mp4`
-      let saved = false
-      if (workspaceDirHandle) {
-        saved = await saveFileInDirectory(workspaceDirHandle, mp4Name, blob)
+      const primaryName = `${projectBaseName}.mp4`
+      const savedPrimary = await saveMp4(primaryName, primary)
+      const withoutBgmName = `${projectBaseName}_without_bgm.mp4`
+      let savedWithoutBgm = false
+      if (withoutBgm) {
+        savedWithoutBgm = await saveMp4(withoutBgmName, withoutBgm)
       }
-      if (!saved) {
-        saved = await saveBlobWithPicker(
-          blob,
-          mp4Name,
-          'MP4 비디오 파일',
-          'video/mp4',
-          ['.mp4'],
-          projectFileHandleRef.current,
-        )
-      }
+      const savedNames = [
+        ...(savedPrimary ? [primaryName] : []),
+        ...(savedWithoutBgm ? [withoutBgmName] : []),
+      ]
 
-      const hasActiveBgm = Boolean(
-        musicClip && musicClip.enabled && !musicTrackMuted && musicClip.volume > 0,
-      )
-      const shouldOfferWithoutBgm =
-        saved && targetRatio === '9:16' && !withoutBgm && hasActiveBgm
-
-      setExportState({
+      setExportState((prev) => ({
+        ...prev,
         open: true,
+        phase: 'done',
         active: false,
-        progress: saved ? 1 : 0,
-        status: saved
-          ? workspaceDirHandle
-            ? `작업 폴더에 저장됨: ${mp4Name}`
-            : 'FHD 내보내기 완료'
-          : '저장 취소됨',
+        progress: savedNames.length > 0 ? 1 : 0,
+        status:
+          savedNames.length > 0
+            ? workspaceDirHandle
+              ? `작업 폴더에 저장됨: ${savedNames.join(', ')}`
+              : `FHD 내보내기 완료 (${savedNames.join(', ')})`
+            : '저장 취소됨',
         targetRatio: null,
         error: null,
-        offerWithoutBgm: shouldOfferWithoutBgm,
-      })
+      }))
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
-        setExportState({
+        setExportState((prev) => ({
+          ...prev,
           open: true,
+          phase: 'done',
           active: false,
           progress: 0,
           status: '내보내기가 취소되었습니다.',
           targetRatio: null,
           error: null,
-          offerWithoutBgm: false,
-        })
+        }))
         return
       }
       setExportState((prev) => ({
         ...prev,
         open: true,
+        phase: 'done',
         active: false,
         error: err instanceof Error ? err.message : String(err),
-        offerWithoutBgm: false,
       }))
     }
   }
@@ -3141,7 +3192,7 @@ function Editor() {
                 size="icon-xs"
                 variant="ghost"
                 disabled={videoClips.length === 0 || exportState.active}
-                onClick={() => void handleExport(aspectRatio)}
+                onClick={() => openExportDialog(aspectRatio)}
                 className="h-7 w-7 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-950/40 disabled:opacity-40"
                 title={`현재 비율(${aspectRatio}) FHD 내보내기`}
               >
@@ -3439,7 +3490,7 @@ function Editor() {
                     size="sm"
                     disabled={videoClips.length === 0 || exportState.active}
                     className="w-full h-8 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
-                    onClick={() => void handleExport(aspectRatio)}
+                    onClick={() => openExportDialog(aspectRatio)}
                     title={`현재 비율(${aspectRatio}) FHD MP4로 내보내기`}
                   >
                     <Download className="w-3.5 h-3.5 mr-1.5" />
@@ -3863,7 +3914,12 @@ function Editor() {
                 onLoadedData={drawPreview}
                 onSeeked={drawPreview}
                 className={`w-full h-full pointer-events-none transition-opacity ${
-                  activeVideoClip && !videoTrackHidden ? 'opacity-100' : 'opacity-0'
+                  activeVideoClip && !videoTrackHidden
+                    ? (activeVideoClip.rotation ?? 0) !== 0 ||
+                      activeVideoClip.flipHorizontal
+                      ? 'opacity-[0.001]'
+                      : 'opacity-100'
+                    : 'opacity-0'
                 } ${
                   activeVideoClip?.fitMode === 'cover'
                     ? 'object-cover'
@@ -4687,6 +4743,78 @@ function Editor() {
                       전체 원본 비율
                     </Button>
                   </div>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <Label className="text-xs text-zinc-300">일괄 회전</Label>
+                      <div className="grid grid-cols-4 gap-1">
+                        {([0, 90, 180, 270] as const).map((deg) => (
+                          <Button
+                            key={`multi-rot-${deg}`}
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            className="h-6 px-1.5 text-[11px] font-mono border-zinc-700 text-zinc-200"
+                            onClick={() => {
+                              pushHistory()
+                              const vSet = new Set(multiSelection.videoIds)
+                              setVideoClips((prev) =>
+                                prev.map((c) =>
+                                  vSet.has(c.id) ? { ...c, rotation: deg } : c,
+                                ),
+                              )
+                            }}
+                          >
+                            {deg}°
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <Label className="text-xs text-zinc-300">
+                        일괄 좌우 반전
+                      </Label>
+                      <div className="flex gap-1">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          className="h-6 text-[11px] border-zinc-700"
+                          onClick={() => {
+                            pushHistory()
+                            const vSet = new Set(multiSelection.videoIds)
+                            setVideoClips((prev) =>
+                              prev.map((c) =>
+                                vSet.has(c.id)
+                                  ? { ...c, flipHorizontal: true }
+                                  : c,
+                              ),
+                            )
+                          }}
+                        >
+                          ON
+                        </Button>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          className="h-6 text-[11px] border-zinc-700"
+                          onClick={() => {
+                            pushHistory()
+                            const vSet = new Set(multiSelection.videoIds)
+                            setVideoClips((prev) =>
+                              prev.map((c) =>
+                                vSet.has(c.id)
+                                  ? { ...c, flipHorizontal: false }
+                                  : c,
+                              ),
+                            )
+                          }}
+                        >
+                          해제
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
                   <div className="flex items-center justify-between">
                     <Label className="text-xs text-zinc-300">일괄 음소거</Label>
                     <div className="flex gap-1">
@@ -5018,6 +5146,97 @@ function Editor() {
                     }
                   >
                     전체 보기 (Fit)
+                  </Button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs text-zinc-300">회전 / 반전</Label>
+                  <span className="text-[11px] font-mono text-zinc-400">
+                    {selectedVideoClip.rotation ?? 0}°
+                    {selectedVideoClip.flipHorizontal ? ' · 좌우반전' : ''}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {([0, 90, 180, 270] as const).map((deg) => {
+                    const active = (selectedVideoClip.rotation ?? 0) === deg
+                    return (
+                      <Button
+                        key={`rot-${deg}`}
+                        type="button"
+                        size="xs"
+                        variant={active ? 'default' : 'outline'}
+                        className={`h-7 text-xs font-mono ${
+                          active
+                            ? 'bg-sky-500 hover:bg-sky-600 text-white'
+                            : 'border-zinc-700 text-zinc-300'
+                        }`}
+                        onClick={() => {
+                          if (active) return
+                          pushHistory()
+                          setVideoClips((prev) =>
+                            prev.map((c) =>
+                              c.id === selectedVideoClip.id
+                                ? { ...c, rotation: deg }
+                                : c,
+                            ),
+                          )
+                        }}
+                      >
+                        {deg}°
+                      </Button>
+                    )
+                  })}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-7 text-xs border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                    onClick={() => {
+                      pushHistory()
+                      setVideoClips((prev) =>
+                        prev.map((c) =>
+                          c.id === selectedVideoClip.id
+                            ? {
+                                ...c,
+                                rotation: (((c.rotation ?? 0) + 90) %
+                                  360) as VideoRotation,
+                              }
+                            : c,
+                        ),
+                      )
+                    }}
+                  >
+                    <RotateCw className="w-3.5 h-3.5 mr-1 text-sky-400" />
+                    90° 회전
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={
+                      selectedVideoClip.flipHorizontal ? 'default' : 'outline'
+                    }
+                    className={`h-7 text-xs ${
+                      selectedVideoClip.flipHorizontal
+                        ? 'bg-sky-500 hover:bg-sky-600 text-white'
+                        : 'border-zinc-700 text-zinc-200 hover:bg-zinc-800'
+                    }`}
+                    onClick={() => {
+                      pushHistory()
+                      setVideoClips((prev) =>
+                        prev.map((c) =>
+                          c.id === selectedVideoClip.id
+                            ? { ...c, flipHorizontal: !c.flipHorizontal }
+                            : c,
+                        ),
+                      )
+                    }}
+                  >
+                    <FlipHorizontal2 className="w-3.5 h-3.5 mr-1" />
+                    좌우 반전
                   </Button>
                 </div>
               </div>
@@ -6097,9 +6316,123 @@ function Editor() {
                 }
               />
               {selectedTextClip.isTimer && (
-                <p className="text-[11px] leading-relaxed text-emerald-300/90 bg-emerald-950/30 border border-emerald-800/40 rounded px-2 py-1.5">
-                  클립 시작 위치부터 00:00.00으로 자동 카운트됩니다. &apos;00:00.00초&apos;처럼 앞뒤에 텍스트를 붙여도 동작합니다.
-                </p>
+                <div className="space-y-2.5 rounded-md border border-emerald-800/50 bg-emerald-950/20 p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label className="text-[11px] text-emerald-200">
+                      타이머 종료 시간 (초)
+                    </Label>
+                    <span className="text-[11px] font-mono text-emerald-300">
+                      {typeof selectedTextClip.timerEndSec === 'number'
+                        ? `${formatStopwatchTime(selectedTextClip.timerEndSec)}에서 정지`
+                        : '클립 끝까지'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      min={0}
+                      step={0.01}
+                      placeholder="클립 끝까지"
+                      value={selectedTextClip.timerEndSec ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim()
+                        if (raw === '') {
+                          pushHistory()
+                          setTextClips((prev) =>
+                            prev.map((t) =>
+                              t.id === selectedTextClip.id
+                                ? { ...t, timerEndSec: undefined }
+                                : t,
+                            ),
+                          )
+                          return
+                        }
+                        const val = Number(raw)
+                        if (!Number.isFinite(val)) return
+                        pushHistory()
+                        setTextClips((prev) =>
+                          prev.map((t) =>
+                            t.id === selectedTextClip.id
+                              ? { ...t, timerEndSec: Math.max(0, val) }
+                              : t,
+                          ),
+                        )
+                      }}
+                      className="h-8 bg-zinc-900 border-zinc-700 text-xs font-mono"
+                    />
+                  </div>
+                  <Slider
+                    min={0}
+                    max={Math.max(0.1, selectedTextClip.duration)}
+                    step={0.05}
+                    value={[
+                      Math.min(
+                        selectedTextClip.duration,
+                        selectedTextClip.timerEndSec ??
+                          selectedTextClip.duration,
+                      ),
+                    ]}
+                    onValueChange={(raw) => {
+                      const val = Array.isArray(raw) ? raw[0] : raw
+                      setTextClips((prev) =>
+                        prev.map((t) =>
+                          t.id === selectedTextClip.id
+                            ? { ...t, timerEndSec: Number(val.toFixed(2)) }
+                            : t,
+                        ),
+                      )
+                    }}
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={playhead < selectedTextClip.timelineStart}
+                      onClick={() => {
+                        pushHistory()
+                        const stopAt = Number(
+                          Math.max(
+                            0,
+                            playhead - selectedTextClip.timelineStart,
+                          ).toFixed(2),
+                        )
+                        setTextClips((prev) =>
+                          prev.map((t) =>
+                            t.id === selectedTextClip.id
+                              ? { ...t, timerEndSec: stopAt }
+                              : t,
+                          ),
+                        )
+                      }}
+                      className="flex-1 h-7 text-[11px] border-emerald-700/60 text-emerald-200 hover:bg-emerald-950/50"
+                    >
+                      현재 위치로 종료 지정
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={selectedTextClip.timerEndSec === undefined}
+                      onClick={() => {
+                        pushHistory()
+                        setTextClips((prev) =>
+                          prev.map((t) =>
+                            t.id === selectedTextClip.id
+                              ? { ...t, timerEndSec: undefined }
+                              : t,
+                          ),
+                        )
+                      }}
+                      className="h-7 px-2 text-[11px] text-zinc-400 hover:text-zinc-100"
+                    >
+                      해제
+                    </Button>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-emerald-300/80">
+                    종료 시간을 지정하면 해당 시간에서 타이머가 멈추고, 남은 클립 지속시간 동안 마지막 숫자가 유지됩니다. (&apos;00:00.00초&apos;처럼 앞뒤 텍스트 조합 가능)
+                  </p>
+                </div>
               )}
 
               {selectedTextClip.isCounter &&
@@ -7794,7 +8127,7 @@ function Editor() {
         onStepChange={handleGuideStepChange}
       />
 
-      {/* FHD Export Blocking Progress Dialog */}
+      {/* FHD Export Setup & Blocking Progress Dialog */}
       <Dialog
         open={exportState.open}
         onOpenChange={(nextOpen) => {
@@ -7803,7 +8136,6 @@ function Editor() {
             ...prev,
             open: nextOpen,
             error: nextOpen ? prev.error : null,
-            offerWithoutBgm: nextOpen ? prev.offerWithoutBgm : false,
           }))
         }}
       >
@@ -7811,114 +8143,176 @@ function Editor() {
           showCloseButton={!exportState.active}
           className="sm:max-w-[440px] bg-zinc-950 border-zinc-800 text-zinc-100"
         >
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-base">
-              <Download className="w-4 h-4 text-emerald-400" />
-              FHD 내보내기
-            </DialogTitle>
-            <DialogDescription className="text-zinc-400 text-xs">
-              {exportState.active
-                ? '내보내기가 진행 중입니다. 완료 후 다이얼로그를 닫을 때까지 편집할 수 없습니다.'
-                : exportState.error
-                  ? '내보내기 중 오류가 발생했습니다.'
-                  : '내보내기 작업이 종료되었습니다. 닫기를 누르면 편집을 계속할 수 있습니다.'}
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-3 py-1">
-            {exportState.error ? (
-              <div className="rounded-md border border-rose-800/60 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">
-                {exportState.error}
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs text-zinc-300">
-                  <span className="truncate pr-2">
-                    {exportState.status || '준비 중...'}
-                  </span>
-                  <span className="font-mono shrink-0 text-emerald-300">
-                    {Math.round(exportState.progress * 100)}%
-                  </span>
-                </div>
-                <Progress value={exportState.progress * 100} className="h-2.5" />
-                {!exportState.active && exportState.offerWithoutBgm && (
-                  <div className="rounded-md border border-amber-700/50 bg-amber-950/30 px-3 py-2.5 text-xs text-amber-200 space-y-1">
-                    <p className="font-medium">
-                      배경 음악을 제거한 버전도 생성할까요?
-                    </p>
-                    <p className="text-[11px] text-amber-300/80 font-mono truncate">
-                      {projectBaseName}_without_bgm.mp4
-                    </p>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          <DialogFooter>
-            {exportState.active ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="border-zinc-700 text-zinc-200 hover:bg-zinc-800"
-                onClick={() => {
-                  setExportState((prev) => ({
-                    ...prev,
-                    status: '취소 중...',
-                  }))
-                  exportAbortRef.current?.abort()
-                }}
-              >
-                <X className="w-3.5 h-3.5 mr-1" />
-                취소
-              </Button>
-            ) : exportState.offerWithoutBgm && !exportState.error ? (
+          {(() => {
+            const dialogRatio = exportState.targetRatio ?? aspectRatio
+            const hasActiveBgm = Boolean(
+              musicClip &&
+                musicClip.enabled &&
+                !musicTrackMuted &&
+                musicClip.volume > 0,
+            )
+            return (
               <>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="border-zinc-700 text-zinc-200 hover:bg-zinc-800"
-                  onClick={() =>
-                    setExportState((prev) => ({
-                      ...prev,
-                      open: false,
-                      error: null,
-                      offerWithoutBgm: false,
-                    }))
-                  }
-                >
-                  닫기
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  className="bg-emerald-600 hover:bg-emerald-700 text-white"
-                  onClick={() => void handleExport('9:16', { withoutBgm: true })}
-                >
-                  <Download className="w-3.5 h-3.5 mr-1" />
-                  배경 음악 제거 버전 생성
-                </Button>
+                <DialogHeader>
+                  <DialogTitle className="flex items-center gap-2 text-base">
+                    <Download className="w-4 h-4 text-emerald-400" />
+                    FHD 내보내기
+                  </DialogTitle>
+                  <DialogDescription className="text-zinc-400 text-xs">
+                    {exportState.phase === 'setup'
+                      ? '내보내기 옵션을 확인한 뒤 시작하세요.'
+                      : exportState.active
+                        ? '내보내기가 진행 중입니다. 완료 후 다이얼로그를 닫을 때까지 편집할 수 없습니다.'
+                        : exportState.error
+                          ? '내보내기 중 오류가 발생했습니다.'
+                          : '내보내기 작업이 종료되었습니다. 닫기를 누르면 편집을 계속할 수 있습니다.'}
+                  </DialogDescription>
+                </DialogHeader>
+
+                <div className="space-y-3 py-1">
+                  {exportState.phase === 'setup' ? (
+                    <>
+                      <div className="rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs flex items-center justify-between text-zinc-300">
+                        <span>{CANVAS_PRESETS[dialogRatio].label}</span>
+                        <span className="font-mono text-zinc-400">
+                          {DEFAULT_FPS}fps ·{' '}
+                          {formatTimecode(totalDuration, DEFAULT_FPS)}
+                        </span>
+                      </div>
+
+                      <div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-3 space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <Checkbox
+                            id="export-also-without-bgm"
+                            checked={
+                              exportState.alsoWithoutBgm && hasActiveBgm
+                            }
+                            disabled={!hasActiveBgm}
+                            onCheckedChange={(checked) =>
+                              setExportState((prev) => ({
+                                ...prev,
+                                alsoWithoutBgm: Boolean(checked),
+                              }))
+                            }
+                            className="mt-0.5"
+                          />
+                          <div className="space-y-1 flex-1 min-w-0">
+                            <Label
+                              htmlFor="export-also-without-bgm"
+                              className={`text-xs font-medium ${
+                                hasActiveBgm
+                                  ? 'text-zinc-100 cursor-pointer'
+                                  : 'text-zinc-500 cursor-not-allowed'
+                              }`}
+                            >
+                              배경 음악 제거 버전도 함께 내보내기
+                            </Label>
+                            <p className="text-[11px] text-zinc-400 leading-relaxed">
+                              {hasActiveBgm
+                                ? '비디오 인코딩을 한 번만 수행하므로 속도 저하 없이 두 파일을 동시에 생성합니다.'
+                                : '현재 활성화된 배경 음악이 없습니다.'}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="pt-1 border-t border-zinc-800/80 text-[11px] font-mono text-zinc-400 space-y-0.5">
+                          <div className="truncate text-zinc-300">
+                            • {projectBaseName}.mp4
+                          </div>
+                          {exportState.alsoWithoutBgm && hasActiveBgm && (
+                            <div className="truncate text-emerald-300">
+                              • {projectBaseName}_without_bgm.mp4
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  ) : exportState.error ? (
+                    <div className="rounded-md border border-rose-800/60 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">
+                      {exportState.error}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-xs text-zinc-300">
+                        <span className="truncate pr-2">
+                          {exportState.status || '준비 중...'}
+                        </span>
+                        <span className="font-mono shrink-0 text-emerald-300">
+                          {Math.round(exportState.progress * 100)}%
+                        </span>
+                      </div>
+                      <Progress
+                        value={exportState.progress * 100}
+                        className="h-2.5"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <DialogFooter>
+                  {exportState.phase === 'setup' ? (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                        onClick={() =>
+                          setExportState((prev) => ({
+                            ...prev,
+                            open: false,
+                            error: null,
+                          }))
+                        }
+                      >
+                        취소
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                        onClick={() => void handleExport()}
+                      >
+                        <Download className="w-3.5 h-3.5 mr-1" />
+                        내보내기 시작
+                      </Button>
+                    </>
+                  ) : exportState.active ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                      onClick={() => {
+                        setExportState((prev) => ({
+                          ...prev,
+                          status: '취소 중...',
+                        }))
+                        exportAbortRef.current?.abort()
+                      }}
+                    >
+                      <X className="w-3.5 h-3.5 mr-1" />
+                      취소
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                      onClick={() =>
+                        setExportState((prev) => ({
+                          ...prev,
+                          open: false,
+                          error: null,
+                        }))
+                      }
+                    >
+                      닫기
+                    </Button>
+                  )}
+                </DialogFooter>
               </>
-            ) : (
-              <Button
-                type="button"
-                size="sm"
-                className="bg-emerald-600 hover:bg-emerald-700 text-white"
-                onClick={() =>
-                  setExportState((prev) => ({
-                    ...prev,
-                    open: false,
-                    error: null,
-                    offerWithoutBgm: false,
-                  }))
-                }
-              >
-                닫기
-              </Button>
-            )}
-          </DialogFooter>
+            )
+          })()}
         </DialogContent>
       </Dialog>
     </div>

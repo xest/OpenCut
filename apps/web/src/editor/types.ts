@@ -70,6 +70,8 @@ export const DEFAULT_OUT_OF_FOCUS: VideoOutOfFocus = {
   vignette: 0.12,
 }
 
+export type VideoRotation = 0 | 90 | 180 | 270
+
 export interface VideoClip {
   id: string
   assetId: string
@@ -82,6 +84,8 @@ export interface VideoClip {
   scale: number
   offsetX: number // -1 to 1 normalized pan
   offsetY: number // -1 to 1 normalized pan
+  rotation?: VideoRotation // clockwise degrees (default 0)
+  flipHorizontal?: boolean // screen-space horizontal flip (default false)
   volume: number // 0 to 1
   muted: boolean
   masks?: VideoMaskRegion[]
@@ -143,6 +147,7 @@ export interface TextClip {
   align: 'left' | 'center' | 'right'
   isDynamic?: boolean
   isTimer?: boolean
+  timerEndSec?: number // elapsed seconds where timer stops and holds final value (undefined = count until clip end)
   isCounter?: boolean
   counterStart?: number
   counterEnd?: number
@@ -184,6 +189,8 @@ export type NineGridPosition =
 export interface ThumbnailOptions {
   dimEnabled: boolean
   dimPercent: number // default 30 when dimEnabled is checked
+  blurEnabled?: boolean
+  blurPx?: number // 1080p-relative blur radius (2..48, default 12)
   grayscaleEnabled?: boolean
   spotColorEnabled?: boolean
   spotColorHex?: string

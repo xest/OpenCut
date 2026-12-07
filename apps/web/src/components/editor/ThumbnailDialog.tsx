@@ -71,6 +71,8 @@ export function ThumbnailDialog({
   const [options, setOptions] = useState<ThumbnailOptions>({
     dimEnabled: true,
     dimPercent: 30,
+    blurEnabled: false,
+    blurPx: 12,
     grayscaleEnabled: true,
     spotColorEnabled: false,
     spotColorHex: '#EF4444',
@@ -182,7 +184,12 @@ export function ThumbnailDialog({
       activeTexts,
       currentTime: playhead,
       options: isPickingSpotColor
-        ? { ...options, grayscaleEnabled: false, dimEnabled: false }
+        ? {
+            ...options,
+            grayscaleEnabled: false,
+            dimEnabled: false,
+            blurEnabled: false,
+          }
         : options,
       showSafeZone,
     })
@@ -401,6 +408,42 @@ export function ThumbnailDialog({
                   onValueChange={(val) => {
                     const v = Array.isArray(val) ? val[0] : val
                     setOptions((prev) => ({ ...prev, dimPercent: v }))
+                  }}
+                />
+              )}
+              <div className="flex items-center justify-between pt-1 border-t border-zinc-800/70">
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="thumb-blur"
+                    checked={Boolean(options.blurEnabled)}
+                    onCheckedChange={(checked) =>
+                      setOptions((prev) => ({
+                        ...prev,
+                        blurEnabled: Boolean(checked),
+                        blurPx: prev.blurPx ?? 12,
+                      }))
+                    }
+                  />
+                  <Label
+                    htmlFor="thumb-blur"
+                    className="text-xs font-medium cursor-pointer"
+                  >
+                    배경 블러(Blur) 적용
+                  </Label>
+                </div>
+                <span className="text-xs font-mono text-sky-400">
+                  {options.blurEnabled ? `${options.blurPx ?? 12}px` : 'OFF'}
+                </span>
+              </div>
+              {options.blurEnabled && (
+                <Slider
+                  min={2}
+                  max={48}
+                  step={1}
+                  value={[options.blurPx ?? 12]}
+                  onValueChange={(val) => {
+                    const v = Array.isArray(val) ? val[0] : val
+                    setOptions((prev) => ({ ...prev, blurPx: v }))
                   }}
                 />
               )}

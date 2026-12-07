@@ -1341,15 +1341,28 @@ export function Timeline({
                             )
                           })()
                         ) : (
-                          <span className="truncate pointer-events-none flex items-center gap-1">
-                            {t.isDynamic && (
-                              <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
-                            )}
-                            {t.isTimer && (
-                              <Timer className="w-3 h-3 text-emerald-300 shrink-0" />
-                            )}
-                            {t.text || '(빈 캡션)'}
-                          </span>
+                          <>
+                            {t.isTimer &&
+                              typeof t.timerEndSec === 'number' &&
+                              t.timerEndSec >= 0 &&
+                              t.timerEndSec < t.duration && (
+                                <div
+                                  className="pointer-events-none absolute top-0 bottom-0 right-0 bg-emerald-950/50 border-l border-emerald-300/80"
+                                  style={{
+                                    left: `${(t.timerEndSec / t.duration) * 100}%`,
+                                  }}
+                                />
+                              )}
+                            <span className="relative z-10 truncate pointer-events-none flex items-center gap-1">
+                              {t.isDynamic && (
+                                <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
+                              )}
+                              {t.isTimer && (
+                                <Timer className="w-3 h-3 text-emerald-300 shrink-0" />
+                              )}
+                              {t.text || '(빈 캡션)'}
+                            </span>
+                          </>
                         )}
                         <div
                           onPointerDown={(e) =>

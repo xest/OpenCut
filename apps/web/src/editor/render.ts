@@ -12,6 +12,7 @@ import {
   type ThumbnailOptions,
   type VideoClip,
   type VideoOutOfFocus,
+  type VideoRotation,
 } from './types'
 
 export type VideoDrawableSource =
@@ -87,6 +88,60 @@ export function getNaverSafeZoneRect(
   }
 }
 
+export function normalizeClipRotation(deg?: number): VideoRotation {
+  if (typeof deg !== 'number' || !Number.isFinite(deg)) return 0
+  const snapped = (((Math.round(deg / 90) * 90) % 360) + 360) % 360
+  if (snapped === 90 || snapped === 180 || snapped === 270) return snapped
+  return 0
+}
+
+export function computeVideoDrawTransform(
+  width: number,
+  height: number,
+  srcW: number,
+  srcH: number,
+  clip: Pick<
+    VideoClip,
+    'fitMode' | 'scale' | 'offsetX' | 'offsetY' | 'rotation' | 'flipHorizontal'
+  >,
+) {
+  const rotation = normalizeClipRotation(clip.rotation)
+  const flipHorizontal = Boolean(clip.flipHorizontal)
+  const isQuarterTurn = rotation === 90 || rotation === 270
+  const effW = isQuarterTurn ? srcH : srcW
+  const effH = isQuarterTurn ? srcW : srcH
+
+  const baseScale =
+    clip.fitMode === 'cover'
+      ? Math.max(width / effW, height / effH)
+      : Math.min(width / effW, height / effH)
+
+  const finalScale = baseScale * (clip.scale || 1)
+  const effDrawW = effW * finalScale
+  const effDrawH = effH * finalScale
+  const rawDrawW = srcW * finalScale
+  const rawDrawH = srcH * finalScale
+
+  const maxShiftX =
+    effDrawW > width ? (effDrawW - width) / 2 : width * 0.25
+  const maxShiftY =
+    effDrawH > height ? (effDrawH - height) / 2 : height * 0.25
+
+  const cx = width / 2 + clip.offsetX * maxShiftX
+  const cy = height / 2 + clip.offsetY * maxShiftY
+
+  return {
+    rotation,
+    flipHorizontal,
+    rawDrawW,
+    rawDrawH,
+    effDrawW,
+    effDrawH,
+    cx,
+    cy,
+  }
+}
+
 export function drawVideoFrame(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -109,24 +164,26 @@ export function drawVideoFrame(
 
   if (!srcW || !srcH) return
 
-  const baseScale =
-    clip.fitMode === 'cover'
-      ? Math.max(width / srcW, height / srcH)
-      : Math.min(width / srcW, height / srcH)
+  const { rotation, flipHorizontal, rawDrawW, rawDrawH, cx, cy } =
+    computeVideoDrawTransform(width, height, srcW, srcH, clip)
 
-  const finalScale = baseScale * (clip.scale || 1)
-  const drawW = srcW * finalScale
-  const drawH = srcH * finalScale
+  if (rotation === 0 && !flipHorizontal) {
+    ctx.drawImage(
+      source,
+      cx - rawDrawW / 2,
+      cy - rawDrawH / 2,
+      rawDrawW,
+      rawDrawH,
+    )
+    return
+  }
 
-  const maxShiftX =
-    drawW > width ? (drawW - width) / 2 : width * 0.25
-  const maxShiftY =
-    drawH > height ? (drawH - height) / 2 : height * 0.25
-
-  const drawX = (width - drawW) / 2 + clip.offsetX * maxShiftX
-  const drawY = (height - drawH) / 2 + clip.offsetY * maxShiftY
-
-  ctx.drawImage(source, drawX, drawY, drawW, drawH)
+  ctx.save()
+  ctx.translate(cx, cy)
+  if (flipHorizontal) ctx.scale(-1, 1)
+  if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180)
+  ctx.drawImage(source, -rawDrawW / 2, -rawDrawH / 2, rawDrawW, rawDrawH)
+  ctx.restore()
 }
 
 function getSafeGridCenter(
@@ -170,6 +227,21 @@ export function formatStopwatchTime(elapsedSec: number): string {
   const secs = totalSecs % 60
   const mins = Math.floor(totalSecs / 60)
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`
+}
+
+export function resolveTimerElapsedSec(
+  clip: Pick<TextClip, 'timelineStart' | 'timerEndSec'>,
+  currentTime: number,
+): number {
+  const rawElapsed = Math.max(0, currentTime - clip.timelineStart)
+  if (
+    typeof clip.timerEndSec === 'number' &&
+    Number.isFinite(clip.timerEndSec) &&
+    clip.timerEndSec >= 0
+  ) {
+    return Math.min(rawElapsed, clip.timerEndSec)
+  }
+  return rawElapsed
 }
 
 function clamp01(v: number): number {
@@ -430,9 +502,9 @@ export function drawTextClip(
 
   let displayText = clip.isTimer
     ? (() => {
-        const elapsed = Math.max(
-          0,
-          (currentTime ?? clip.timelineStart) - clip.timelineStart,
+        const elapsed = resolveTimerElapsedSec(
+          clip,
+          currentTime ?? clip.timelineStart,
         )
         const timerStr = formatStopwatchTime(elapsed)
         if (clip.text.includes('00:00.00')) {
@@ -1296,6 +1368,72 @@ export function normalizeOutOfFocus(
   }
 }
 
+function fillClampPaddedCanvas(
+  srcCanvas: HTMLCanvasElement,
+  padCanvas: HTMLCanvasElement,
+  sw: number,
+  sh: number,
+  pad: number,
+): CanvasRenderingContext2D | null {
+  const pCtx = padCanvas.getContext('2d')
+  if (!pCtx) return null
+  pCtx.save()
+  pCtx.setTransform(1, 0, 0, 1, 0, 0)
+  pCtx.globalCompositeOperation = 'source-over'
+  pCtx.filter = 'none'
+  pCtx.clearRect(0, 0, sw + pad * 2, sh + pad * 2)
+  pCtx.drawImage(srcCanvas, pad, pad)
+  pCtx.drawImage(srcCanvas, 0, 0, sw, 1, pad, 0, sw, pad)
+  pCtx.drawImage(srcCanvas, 0, sh - 1, sw, 1, pad, pad + sh, sw, pad)
+  pCtx.drawImage(srcCanvas, 0, 0, 1, sh, 0, pad, pad, sh)
+  pCtx.drawImage(srcCanvas, sw - 1, 0, 1, sh, pad + sw, pad, pad, sh)
+  pCtx.drawImage(srcCanvas, 0, 0, 1, 1, 0, 0, pad, pad)
+  pCtx.drawImage(srcCanvas, sw - 1, 0, 1, 1, pad + sw, 0, pad, pad)
+  pCtx.drawImage(srcCanvas, 0, sh - 1, 1, 1, 0, pad + sh, pad, pad)
+  pCtx.drawImage(srcCanvas, sw - 1, sh - 1, 1, 1, pad + sw, pad + sh, pad, pad)
+  pCtx.restore()
+  return pCtx
+}
+
+function applyEdgeSafeBlurToCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  blurRadius: number,
+) {
+  if (blurRadius <= 0.05) return
+  const pad = Math.min(96, Math.ceil(blurRadius * 2) + 4)
+  oofSrcCanvas = ensureSizedCanvas(oofSrcCanvas, width, height)
+  oofPadCanvas = ensureSizedCanvas(
+    oofPadCanvas,
+    width + pad * 2,
+    height + pad * 2,
+  )
+  if (!oofSrcCanvas || !oofPadCanvas) return
+  const sCtx = oofSrcCanvas.getContext('2d')
+  if (!sCtx) return
+
+  sCtx.save()
+  sCtx.setTransform(1, 0, 0, 1, 0, 0)
+  sCtx.globalCompositeOperation = 'source-over'
+  sCtx.filter = 'none'
+  sCtx.clearRect(0, 0, width, height)
+  sCtx.drawImage(ctx.canvas, 0, 0, width, height)
+  sCtx.restore()
+
+  if (!fillClampPaddedCanvas(oofSrcCanvas, oofPadCanvas, width, height, pad)) {
+    return
+  }
+
+  ctx.save()
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.clearRect(0, 0, width, height)
+  ctx.filter = `blur(${blurRadius.toFixed(2)}px)`
+  ctx.drawImage(oofPadCanvas, -pad, -pad)
+  ctx.restore()
+}
+
 function renderEdgeSafeBlurredFrame(
   videoElement: VideoDrawableSource,
   clip: VideoClip,
@@ -1315,9 +1453,8 @@ function renderEdgeSafeBlurredFrame(
   if (!oofSrcCanvas || !oofPadCanvas || !oofBlurCanvas) return null
 
   const sCtx = oofSrcCanvas.getContext('2d')
-  const pCtx = oofPadCanvas.getContext('2d')
   const bCtx = oofBlurCanvas.getContext('2d')
-  if (!sCtx || !pCtx || !bCtx) return null
+  if (!sCtx || !bCtx) return null
 
   sCtx.save()
   sCtx.setTransform(1, 0, 0, 1, 0, 0)
@@ -1329,21 +1466,9 @@ function renderEdgeSafeBlurredFrame(
   sCtx.restore()
 
   // CLAMP_TO_EDGE padding prevents dark vignetting around the frame border when blurring
-  pCtx.save()
-  pCtx.setTransform(1, 0, 0, 1, 0, 0)
-  pCtx.globalCompositeOperation = 'source-over'
-  pCtx.filter = 'none'
-  pCtx.clearRect(0, 0, sw + pad * 2, sh + pad * 2)
-  pCtx.drawImage(oofSrcCanvas, pad, pad)
-  pCtx.drawImage(oofSrcCanvas, 0, 0, sw, 1, pad, 0, sw, pad)
-  pCtx.drawImage(oofSrcCanvas, 0, sh - 1, sw, 1, pad, pad + sh, sw, pad)
-  pCtx.drawImage(oofSrcCanvas, 0, 0, 1, sh, 0, pad, pad, sh)
-  pCtx.drawImage(oofSrcCanvas, sw - 1, 0, 1, sh, pad + sw, pad, pad, sh)
-  pCtx.drawImage(oofSrcCanvas, 0, 0, 1, 1, 0, 0, pad, pad)
-  pCtx.drawImage(oofSrcCanvas, sw - 1, 0, 1, 1, pad + sw, 0, pad, pad)
-  pCtx.drawImage(oofSrcCanvas, 0, sh - 1, 1, 1, 0, pad + sh, pad, pad)
-  pCtx.drawImage(oofSrcCanvas, sw - 1, sh - 1, 1, 1, pad + sw, pad + sh, pad, pad)
-  pCtx.restore()
+  if (!fillClampPaddedCanvas(oofSrcCanvas, oofPadCanvas, sw, sh, pad)) {
+    return null
+  }
 
   bCtx.save()
   bCtx.setTransform(1, 0, 0, 1, 0, 0)
@@ -1952,6 +2077,12 @@ export function renderThumbnailFrame(params: {
     } else {
       drawVideoFrame(ctx, width, height, videoElement, videoClip)
       drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
+    }
+
+    if (options.blurEnabled && (options.blurPx ?? 12) > 0) {
+      const unitScale = Math.min(width, height) / 1080
+      const blurRadius = Math.max(0, Math.min(64, options.blurPx ?? 12)) * unitScale
+      applyEdgeSafeBlurToCanvas(ctx, width, height, blurRadius)
     }
   }
 
