@@ -71,7 +71,7 @@ interface TimelineProps {
   onAddCounterText?: () => void
   onUpdateCounterBoundaries?: (id: string, nextBoundaries: number[]) => void
   onDeleteSelected: () => void
-  onBeginDrag?: () => void
+  onBeginDrag?: (label?: string) => void
   onMoveVideoClip: (id: string, nextStart: number) => void
   onMoveTextClip: (id: string, nextStart: number, nextLayer?: number) => void
   onResizeVideoClip?: (
@@ -453,7 +453,26 @@ export function Timeline({
         return
       }
       drag.hasMoved = true
-      onBeginDrag?.()
+      const isMultiMove =
+        drag.mode === 'move' &&
+        !drag.altCopy &&
+        isClipInMulti(drag.kind, drag.id) &&
+        Boolean(onMoveMultiClips) &&
+        (multiSelection?.videoIds.length ?? 0) +
+          (multiSelection?.textIds.length ?? 0) >
+          1
+      const dragLabel = drag.altCopy
+        ? '클립 복제 이동'
+        : isMultiMove
+          ? '다중 클립 이동'
+          : drag.mode === 'move'
+            ? drag.kind === 'video'
+              ? '영상 클립 이동'
+              : '캡션 이동'
+            : drag.kind === 'video'
+              ? '영상 길이 조절'
+              : '캡션 길이 조절'
+      onBeginDrag?.(dragLabel)
       if (drag.altCopy) {
         const dupId =
           drag.kind === 'video'
@@ -1198,7 +1217,7 @@ export function Timeline({
                                   t.timelineStart + t.duration > v.timelineStart,
                               )
                             if (!targetVideo) return
-                            onBeginDrag?.()
+                            onBeginDrag?.('캡션 왼쪽 경계 맞춤')
                             const end = t.timelineStart + t.duration
                             const nextStart = targetVideo.timelineStart
                             const nextDuration = Math.max(0.1, end - nextStart)
@@ -1262,7 +1281,7 @@ export function Timeline({
                                       onPointerDown={(e) => {
                                         e.stopPropagation()
                                         onSelect({ kind: 'text', id: t.id })
-                                        onBeginDrag?.()
+                                        onBeginDrag?.('카운터 구간 조절')
                                         e.currentTarget.setPointerCapture(
                                           e.pointerId,
                                         )
@@ -1390,7 +1409,7 @@ export function Timeline({
                                   t.timelineStart + t.duration > v.timelineStart,
                               )
                             if (!targetVideo) return
-                            onBeginDrag?.()
+                            onBeginDrag?.('캡션 오른쪽 경계 맞춤')
                             const targetEnd =
                               targetVideo.timelineStart + targetVideo.duration
                             const nextDuration = Math.max(

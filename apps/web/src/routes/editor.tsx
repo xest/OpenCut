@@ -32,6 +32,7 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { HistoryPanel } from '#/components/editor/HistoryPanel'
 import { PerCharColorEditor } from '#/components/editor/PerCharColorEditor'
 import { ThumbnailDialog } from '#/components/editor/ThumbnailDialog'
 import { Timeline } from '#/components/editor/Timeline'
@@ -57,6 +58,16 @@ import {
   separateSpeechWithAi,
 } from '#/editor/aiMusicRemoval'
 import { exportFhdMp4Dual } from '#/editor/exporter'
+import {
+  buildChronologicalHistory,
+  filterHistoryByValidAssets,
+  jumpToHistoryIndex,
+  MAX_HISTORY_ENTRIES,
+  trimHistoryForLimit,
+  type HistoryEntry,
+  type HistoryMeta,
+  type HistoryState,
+} from '#/editor/historyOps'
 import {
   clearAutosaveProject,
   computeProjectSignature,
@@ -105,6 +116,7 @@ import {
 } from '#/editor/timelineOps'
 import {
   CANVAS_PRESETS,
+  DEFAULT_ASPECT_RATIO,
   DEFAULT_FPS,
   DEFAULT_OUT_OF_FOCUS,
   DEFAULT_TRANSITION_DURATION,
@@ -184,7 +196,7 @@ function readAudioMetadata(url: string): Promise<{ duration: number }> {
 const UI_PREFS_STORAGE_KEY = 'myopencut.ui.prefs.v1'
 
 function Editor() {
-  const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9')
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>(DEFAULT_ASPECT_RATIO)
   const [showSafeZone, setShowSafeZone] = useState(false)
   const [showCenterGuide, setShowCenterGuide] = useState(false)
 
@@ -272,63 +284,130 @@ function Editor() {
     setCounterMarkStep(0)
   }, [selectedTextId])
 
-  interface HistorySnapshot {
-    videoClips: VideoClip[]
-    textClips: TextClip[]
-    musicClip: MusicClip | null
-    playhead: number
-    selection: SelectionTarget
-  }
-  const undoStackRef = useRef<HistorySnapshot[]>([])
-  const redoStackRef = useRef<HistorySnapshot[]>([])
-  const [, setHistoryTick] = useState(0)
+  const undoStackRef = useRef<HistoryEntry[]>([])
+  const redoStackRef = useRef<HistoryEntry[]>([])
+  const currentHistoryMetaRef = useRef<HistoryMeta>({
+    id: nextId('hist'),
+    label: '새 프로젝트',
+    timestamp: Date.now(),
+  })
+  const lastCoalesceRef = useRef<{ key: string; at: number } | null>(null)
+  const [historyTick, setHistoryTick] = useState(0)
 
   const snapshotNow = useCallback(
-    (): HistorySnapshot => ({
+    (): HistoryState => ({
+      aspectRatio,
       videoClips,
       textClips,
       musicClip,
       playhead,
       selection,
     }),
-    [videoClips, textClips, musicClip, playhead, selection],
+    [aspectRatio, videoClips, textClips, musicClip, playhead, selection],
   )
 
-  const pushHistory = useCallback(() => {
-    undoStackRef.current = [...undoStackRef.current.slice(-49), snapshotNow()]
-    redoStackRef.current = []
-    setHistoryTick((t) => t + 1)
-  }, [snapshotNow])
+  const pushHistory = useCallback(
+    (label = '편집', coalesceKey?: string) => {
+      const now = Date.now()
+      if (
+        coalesceKey &&
+        lastCoalesceRef.current &&
+        lastCoalesceRef.current.key === coalesceKey &&
+        now - lastCoalesceRef.current.at < 800
+      ) {
+        lastCoalesceRef.current.at = now
+        currentHistoryMetaRef.current = {
+          ...currentHistoryMetaRef.current,
+          label,
+          timestamp: now,
+        }
+        return
+      }
+      const entry: HistoryEntry = {
+        ...currentHistoryMetaRef.current,
+        ...snapshotNow(),
+      }
+      undoStackRef.current = [
+        ...undoStackRef.current.slice(-(MAX_HISTORY_ENTRIES - 1)),
+        entry,
+      ]
+      redoStackRef.current = []
+      currentHistoryMetaRef.current = {
+        id: nextId('hist'),
+        label,
+        timestamp: now,
+      }
+      lastCoalesceRef.current = coalesceKey ? { key: coalesceKey, at: now } : null
+      setHistoryTick((t) => t + 1)
+    },
+    [snapshotNow],
+  )
+
+  const handleJumpHistory = useCallback(
+    (targetIndex: number) => {
+      const res = jumpToHistoryIndex(
+        {
+          undo: undoStackRef.current,
+          redo: redoStackRef.current,
+          currentMeta: currentHistoryMetaRef.current,
+        },
+        snapshotNow(),
+        targetIndex,
+      )
+      if (!res) return
+      undoStackRef.current = res.nextStack.undo
+      redoStackRef.current = res.nextStack.redo
+      currentHistoryMetaRef.current = res.nextStack.currentMeta
+      lastCoalesceRef.current = null
+      setIsPlaying(false)
+      setAspectRatio(res.targetState.aspectRatio)
+      setVideoClips(res.targetState.videoClips)
+      setTextClips(res.targetState.textClips)
+      setMusicClip(res.targetState.musicClip)
+      setPlayhead(res.targetState.playhead)
+      setSelection(res.targetState.selection)
+      setMultiSelection({ videoIds: [], textIds: [] })
+      setExtractStart(null)
+      setHistoryTick((t) => t + 1)
+    },
+    [snapshotNow],
+  )
 
   const handleUndo = useCallback(() => {
-    const prev = undoStackRef.current[undoStackRef.current.length - 1]
-    if (!prev) return
-    undoStackRef.current = undoStackRef.current.slice(0, -1)
-    redoStackRef.current = [...redoStackRef.current, snapshotNow()]
-    setIsPlaying(false)
-    setVideoClips(prev.videoClips)
-    setTextClips(prev.textClips)
-    setMusicClip(prev.musicClip)
-    setPlayhead(prev.playhead)
-    setSelection(prev.selection)
-    setExtractStart(null)
-    setHistoryTick((t) => t + 1)
-  }, [snapshotNow])
+    handleJumpHistory(undoStackRef.current.length - 1)
+  }, [handleJumpHistory])
 
   const handleRedo = useCallback(() => {
-    const next = redoStackRef.current[redoStackRef.current.length - 1]
-    if (!next) return
-    redoStackRef.current = redoStackRef.current.slice(0, -1)
-    undoStackRef.current = [...undoStackRef.current, snapshotNow()]
-    setIsPlaying(false)
-    setVideoClips(next.videoClips)
-    setTextClips(next.textClips)
-    setMusicClip(next.musicClip)
-    setPlayhead(next.playhead)
-    setSelection(next.selection)
-    setExtractStart(null)
-    setHistoryTick((t) => t + 1)
-  }, [snapshotNow])
+    handleJumpHistory(undoStackRef.current.length + 1)
+  }, [handleJumpHistory])
+
+  const chronologicalHistory = useMemo(
+    () =>
+      buildChronologicalHistory(
+        {
+          undo: undoStackRef.current,
+          redo: redoStackRef.current,
+          currentMeta: currentHistoryMetaRef.current,
+        },
+        {
+          aspectRatio,
+          videoClips,
+          textClips,
+          musicClip,
+          playhead,
+          selection,
+        },
+      ),
+    [
+      historyTick,
+      aspectRatio,
+      videoClips,
+      textClips,
+      musicClip,
+      playhead,
+      selection,
+    ],
+  )
 
   const [extractStart, setExtractStart] = useState<number | null>(null)
   const [thumbnailOpen, setThumbnailOpen] = useState(false)
@@ -394,6 +473,9 @@ function Editor() {
   const [rightCollapsed, setRightCollapsed] = useState(false)
   const [timelineCollapsed, setTimelineCollapsed] = useState(false)
   const [leftPanelTab, setLeftPanelTab] = useState<'media' | 'project'>('media')
+  const [rightPanelTab, setRightPanelTab] = useState<
+    'properties' | 'history' | 'shortcuts'
+  >('properties')
   const handleGuideStepChange = useCallback((target: string) => {
     if (
       target === 'header-save' ||
@@ -407,6 +489,7 @@ function Editor() {
       setLeftPanelTab('media')
     } else if (target === 'inspector') {
       setRightCollapsed(false)
+      setRightPanelTab('properties')
     } else if (target === 'timeline') {
       setTimelineCollapsed(false)
     }
@@ -438,7 +521,6 @@ function Editor() {
       const raw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY)
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<{
-          aspectRatio: AspectRatio
           showSafeZone: boolean
           showCenterGuide: boolean
           pxPerSec: number
@@ -446,15 +528,13 @@ function Editor() {
           rightCollapsed: boolean
           timelineCollapsed: boolean
           leftPanelTab: 'media' | 'project'
+          rightPanelTab: 'properties' | 'history' | 'shortcuts'
           maskDrawTool: 'polygon' | 'lasso' | 'rect' | 'circle'
           maskCircleDiameterPx: number
           lastBlurFeatherPx: number
           lastCleanPlateFeatherPx: number
           lastBlurPx: number
         }>
-        if (parsed.aspectRatio === '16:9' || parsed.aspectRatio === '9:16') {
-          setAspectRatio(parsed.aspectRatio)
-        }
         if (typeof parsed.showSafeZone === 'boolean') {
           setShowSafeZone(parsed.showSafeZone)
         }
@@ -482,6 +562,13 @@ function Editor() {
           parsed.leftPanelTab === 'project'
         ) {
           setLeftPanelTab(parsed.leftPanelTab)
+        }
+        if (
+          parsed.rightPanelTab === 'properties' ||
+          parsed.rightPanelTab === 'history' ||
+          parsed.rightPanelTab === 'shortcuts'
+        ) {
+          setRightPanelTab(parsed.rightPanelTab)
         }
         if (
           parsed.maskDrawTool === 'polygon' ||
@@ -538,7 +625,6 @@ function Editor() {
       window.localStorage.setItem(
         UI_PREFS_STORAGE_KEY,
         JSON.stringify({
-          aspectRatio,
           showSafeZone,
           showCenterGuide,
           pxPerSec,
@@ -546,6 +632,7 @@ function Editor() {
           rightCollapsed,
           timelineCollapsed,
           leftPanelTab,
+          rightPanelTab,
           maskDrawTool,
           maskCircleDiameterPx,
           lastBlurFeatherPx,
@@ -558,7 +645,6 @@ function Editor() {
     }
   }, [
     prefsReady,
-    aspectRatio,
     showSafeZone,
     showCenterGuide,
     pxPerSec,
@@ -566,6 +652,7 @@ function Editor() {
     rightCollapsed,
     timelineCollapsed,
     leftPanelTab,
+    rightPanelTab,
     maskDrawTool,
     maskCircleDiameterPx,
     lastBlurFeatherPx,
@@ -940,6 +1027,34 @@ function Editor() {
         project.musicClip && validAssetIds.has(project.musicClip.assetId)
           ? project.musicClip
           : null
+      if (project.history) {
+        const filtered = filterHistoryByValidAssets(
+          project.history,
+          validAssetIds,
+        )
+        const trimmed = trimHistoryForLimit(
+          filtered.undo,
+          filtered.redo,
+          MAX_HISTORY_ENTRIES,
+        )
+        undoStackRef.current = trimmed.undo
+        redoStackRef.current = trimmed.redo
+        currentHistoryMetaRef.current = {
+          id: nextId('hist'),
+          label: filtered.currentLabel || '프로젝트 열기',
+          timestamp: filtered.currentTimestamp ?? Date.now(),
+        }
+      } else {
+        undoStackRef.current = []
+        redoStackRef.current = []
+        currentHistoryMetaRef.current = {
+          id: nextId('hist'),
+          label: '프로젝트 열기',
+          timestamp: Date.now(),
+        }
+      }
+      lastCoalesceRef.current = null
+      setHistoryTick((t) => t + 1)
       setAspectRatio(project.aspectRatio)
       setAssets(nextAssets)
       setVideoClips(nextVideoClips)
@@ -956,6 +1071,7 @@ function Editor() {
       setPlayhead(project.playhead ?? 0)
       setPlaybackRate(1)
       setSelection(null)
+      setMultiSelection({ videoIds: [], textIds: [] })
       pendingRelinkMapRef.current.clear()
       setPendingRelinkCount(0)
       setPendingProject(null)
@@ -981,7 +1097,7 @@ function Editor() {
     }
 
     const emptyProject = serializeProject({
-      aspectRatio,
+      aspectRatio: DEFAULT_ASPECT_RATIO,
       playhead: 0,
       assets: {},
       videoClips: [],
@@ -1043,13 +1159,23 @@ function Editor() {
       }
     }
 
+    undoStackRef.current = []
+    redoStackRef.current = []
+    currentHistoryMetaRef.current = {
+      id: nextId('hist'),
+      label: '새 프로젝트',
+      timestamp: Date.now(),
+    }
+    lastCoalesceRef.current = null
+    setHistoryTick((t) => t + 1)
+    setAspectRatio(DEFAULT_ASPECT_RATIO)
     setAssets({})
     setVideoClips([])
     setTextClips([])
     setMusicClip(null)
     setSavedSignature(
       computeProjectSignature({
-        aspectRatio,
+        aspectRatio: DEFAULT_ASPECT_RATIO,
         videoClips: [],
         textClips: [],
         musicClip: null,
@@ -1064,7 +1190,7 @@ function Editor() {
     setRelinkNotice(null)
     void clearAutosaveProject()
     setWelcomeOpen(false)
-  }, [newProjectName, aspectRatio, getPickerStartIn])
+  }, [newProjectName, getPickerStartIn])
 
   const handleStartNewProject = useCallback(() => {
     runWithUnsavedGuard({
@@ -1085,6 +1211,12 @@ function Editor() {
         videoClips,
         textClips,
         musicClip,
+        history: {
+          undo: undoStackRef.current,
+          redo: redoStackRef.current,
+          currentLabel: currentHistoryMetaRef.current.label,
+          currentTimestamp: currentHistoryMetaRef.current.timestamp,
+        },
       })
       const res = await saveProjectWithHandle(
         project,
@@ -1642,7 +1774,8 @@ function Editor() {
   }, [activeVideoClip?.id, isPlaying])
 
   const appendVideoAssetToTimeline = useCallback(
-    (asset: MediaAsset, targetRatio: AspectRatio) => {
+    (asset: MediaAsset, targetRatio: AspectRatio, withHistory = true) => {
+      if (withHistory) pushHistory('비디오 클립 추가')
       const clipId = nextId('vclip')
       setVideoClips((prev) => {
         const start = getVideoTimelineDuration(prev)
@@ -1665,7 +1798,7 @@ function Editor() {
       })
       setSelection({ kind: 'video', id: clipId })
     },
-    [],
+    [pushHistory],
   )
 
   const handleImportVideos = async (
@@ -1676,6 +1809,7 @@ function Editor() {
     const wasEmptyProject = videoClips.length === 0 && textClips.length === 0
     const list = Array.from(files)
     let createdDefaultCaptions = false
+    let pushedHistoryForImport = false
 
     for (let idx = 0; idx < list.length; idx++) {
       const file = list[idx]
@@ -1700,8 +1834,12 @@ function Editor() {
         if (handles?.[idx]) {
           void saveAssetHandlesForFile(asset.id, file, handles[idx])
         }
+        if (!pushedHistoryForImport) {
+          pushHistory('비디오 추가')
+          pushedHistoryForImport = true
+        }
         setAssets((prev) => ({ ...prev, [asset.id]: asset }))
-        appendVideoAssetToTimeline(asset, aspectRatio)
+        appendVideoAssetToTimeline(asset, aspectRatio, false)
 
         // When starting a brand new project, create 3 default 10s captions:
         // Layer 0 (캡션 1): 전체화면 텍스트 (10s)
@@ -1851,6 +1989,7 @@ function Editor() {
       if (handles?.[0]) {
         void saveAssetHandlesForFile(asset.id, file, handles[0])
       }
+      pushHistory('배경 음악 추가')
       setAssets((prev) => ({ ...prev, [asset.id]: asset }))
       const mId = nextId('music')
       setMusicClip({
@@ -1919,7 +2058,7 @@ function Editor() {
       description: `현재 프로젝트에 저장하지 않은 변경 사항이 있습니다. 화면 비율을 ${nextRatio}로 변경하면 모든 비디오 클립의 화면 맞춤(Fit/Cover)이 재조정됩니다.`,
       proceedLabel: `${nextRatio}로 변경`,
       onProceed: () => {
-        pushHistory()
+        pushHistory(`화면 비율 변경 (${nextRatio})`)
         setAspectRatio(nextRatio)
         setVideoClips((prev) =>
           prev.map((c) => ({
@@ -1945,7 +2084,14 @@ function Editor() {
   const updateSelectedOutOfFocus = useCallback(
     (patch: Partial<VideoOutOfFocus>, withHistory = false) => {
       if (!selectedVideoClip) return
-      if (withHistory) pushHistory()
+      if (withHistory) {
+        pushHistory('아웃포커싱 설정')
+      } else {
+        pushHistory(
+          '아웃포커싱 조정',
+          `oof:${selectedVideoClip.id}:${Object.keys(patch).sort().join(',')}`,
+        )
+      }
       setVideoClips((prev) =>
         prev.map((c) =>
           c.id === selectedVideoClip.id
@@ -1977,7 +2123,7 @@ function Editor() {
       if (!target || lockedCaptionLayers.includes(target.layer ?? 0)) return
       const tEnd = target.timelineStart + target.duration
       if (playhead <= target.timelineStart || playhead >= tEnd - 0.1) return
-      pushHistory()
+      pushHistory('캡션 왼쪽 자르기')
       setTextClips((prev) =>
         prev.map((t) =>
           t.id === selection.id
@@ -2001,7 +2147,7 @@ function Editor() {
       playhead,
     )
     if (res.nextPlayhead === null) return
-    pushHistory()
+    pushHistory('클립 왼쪽 자르기')
     setVideoClips(res.clips)
     setTextClips([...res.texts, ...lockedTexts])
     setPlayhead(res.nextPlayhead)
@@ -2021,7 +2167,7 @@ function Editor() {
       if (!target || lockedCaptionLayers.includes(target.layer ?? 0)) return
       const tEnd = target.timelineStart + target.duration
       if (playhead >= tEnd || playhead <= target.timelineStart + 0.1) return
-      pushHistory()
+      pushHistory('캡션 오른쪽 자르기')
       setTextClips((prev) =>
         prev.map((t) =>
           t.id === selection.id
@@ -2045,7 +2191,7 @@ function Editor() {
       playhead,
     )
     if (res.clips === videoClips) return
-    pushHistory()
+    pushHistory('클립 오른쪽 자르기')
     setVideoClips(res.clips)
     setTextClips([...res.texts, ...lockedTexts])
   }, [
@@ -2066,7 +2212,7 @@ function Editor() {
         nextId('text'),
       )
       if (!res.rightId) return
-      pushHistory()
+      pushHistory('캡션 분리')
       setTextClips(res.texts)
       setSelection({ kind: 'text', id: res.rightId })
       return
@@ -2079,7 +2225,7 @@ function Editor() {
       nextId('vclip'),
     )
     if (!res.rightId) return
-    pushHistory()
+    pushHistory('클립 분리')
     setVideoClips(res.clips)
     // Also split unlocked text clips overlapping playhead
     let nextTexts = textClips
@@ -2109,7 +2255,7 @@ function Editor() {
 
   const handleRemoveGaps = useCallback(() => {
     if (videoClips.length === 0 || videoTrackLocked) return
-    pushHistory()
+    pushHistory('타임라인 공백 제거')
     const unlockedTexts = textClips.filter(
       (t) => !lockedCaptionLayers.includes(t.layer ?? 0),
     )
@@ -2142,7 +2288,7 @@ function Editor() {
     )
     setExtractStart(null)
     if (res.nextPlayhead === null) return
-    pushHistory()
+    pushHistory('구간 들어내기')
     setVideoClips(res.clips)
     setTextClips([...res.texts, ...lockedTexts])
     setPlayhead(res.nextPlayhead)
@@ -2193,7 +2339,7 @@ function Editor() {
   const handlePasteAtPlayhead = useCallback(() => {
     const copied = clipboardRef.current
     if (!copied) return
-    pushHistory()
+    pushHistory('클립 붙여넣기')
     if (copied.kind === 'multi') {
       const newVideoIds: string[] = []
       const newTextIds: string[] = []
@@ -2288,7 +2434,7 @@ function Editor() {
   )
 
   const handleAddText = useCallback(() => {
-    pushHistory()
+    pushHistory('캡션 추가')
     const id = nextId('text')
     const timelineStart = activeVideoClip ? activeVideoClip.timelineStart : playhead
     const duration = activeVideoClip ? activeVideoClip.duration : 3
@@ -2319,7 +2465,7 @@ function Editor() {
   }, [playhead, activeVideoClip, textClips, aspectRatio, pushHistory])
 
   const handleAddDynamicText = useCallback(() => {
-    pushHistory()
+    pushHistory('전체화면 텍스트 추가')
     const id = nextId('text')
     const timelineStart = activeVideoClip ? activeVideoClip.timelineStart : playhead
     const duration = activeVideoClip ? activeVideoClip.duration : 3
@@ -2354,7 +2500,7 @@ function Editor() {
   }, [playhead, activeVideoClip, textClips, aspectRatio, pushHistory])
 
   const handleAddTimerText = useCallback(() => {
-    pushHistory()
+    pushHistory('타이머 초시계 추가')
     const id = nextId('text')
     const timelineStart = activeVideoClip ? activeVideoClip.timelineStart : playhead
     const duration = activeVideoClip ? activeVideoClip.duration : 10
@@ -2385,7 +2531,7 @@ function Editor() {
   }, [playhead, activeVideoClip, textClips, aspectRatio, pushHistory])
 
   const handleAddCounterText = useCallback(() => {
-    pushHistory()
+    pushHistory('카운터 추가')
     const id = nextId('text')
     const timelineStart = activeVideoClip ? activeVideoClip.timelineStart : playhead
     const duration = activeVideoClip ? activeVideoClip.duration : 5
@@ -2503,7 +2649,7 @@ function Editor() {
     const multiTotal =
       multiSelection.videoIds.length + multiSelection.textIds.length
     if (multiTotal > 0) {
-      pushHistory()
+      pushHistory('다중 선택 삭제')
       const vSet = new Set(multiSelection.videoIds)
       const tSet = new Set(multiSelection.textIds)
       if (vSet.size > 0 && !videoTrackLocked) {
@@ -2527,7 +2673,7 @@ function Editor() {
       const target = textClips.find((t) => t.id === selection.id)
       if (target && lockedCaptionLayers.includes(target.layer ?? 0)) return
     }
-    pushHistory()
+    pushHistory('클립 삭제')
     if (selection.kind === 'video') {
       setVideoClips((prev) => prev.filter((c) => c.id !== selection.id))
     } else if (selection.kind === 'text') {
@@ -2613,7 +2759,11 @@ function Editor() {
             : lastCleanPlateFeatherPx,
         blurPx: maskDrawMode === 'blur' ? lastBlurPx : undefined,
       }
-      pushHistory()
+      pushHistory(
+        maskDrawMode === 'clean-plate'
+          ? '배경 교체 마스크 추가'
+          : '블러 마스크 추가',
+      )
       setVideoClips((prev) =>
         prev.map((c) =>
           c.id === targetClip.id
@@ -3810,7 +3960,7 @@ function Editor() {
                     0,
                     Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)),
                   )
-                  pushHistory()
+                  pushHistory('아웃포커싱 초점 이동')
                   focusDraggingRef.current = true
                   setVideoClips((prev) =>
                     prev.map((c) =>
@@ -3973,7 +4123,7 @@ function Editor() {
                 if (!drag.hasMoved) {
                   if (Math.hypot(dx, dy) < 3) return
                   drag.hasMoved = true
-                  pushHistory()
+                  pushHistory('미리보기 위치 이동')
                 }
                 const rect = e.currentTarget.getBoundingClientRect()
                 const nextX = Math.max(
@@ -4817,7 +4967,7 @@ function Editor() {
               className="text-[11px] text-zinc-500 hover:text-zinc-300 tracking-wider [writing-mode:vertical-rl]"
               title="오른쪽 패널 펼치기"
             >
-              속성 · 단축키
+              속성 · 히스토리 · 단축키
             </button>
           </aside>
         ) : (
@@ -4827,7 +4977,7 @@ function Editor() {
           >
             <div className="flex items-center justify-between px-3.5 py-2 border-b border-zinc-800/80 shrink-0">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                속성 · 단축키
+                인스펙터
               </span>
               <Button
                 type="button"
@@ -4840,6 +4990,101 @@ function Editor() {
                 <PanelRightClose className="w-3.5 h-3.5" />
               </Button>
             </div>
+            {/* 3-Tab Bar */}
+            <div className="grid grid-cols-3 gap-1 p-1.5 border-b border-zinc-800/80 bg-zinc-950/60 shrink-0">
+              {(
+                [
+                  { key: 'properties', label: '속성' },
+                  {
+                    key: 'history',
+                    label:
+                      chronologicalHistory.entries.length > 1
+                        ? `히스토리 (${chronologicalHistory.entries.length - 1})`
+                        : '히스토리',
+                  },
+                  { key: 'shortcuts', label: '단축키' },
+                ] as const
+              ).map((tab) => {
+                const active = rightPanelTab === tab.key
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setRightPanelTab(tab.key)}
+                    className={`h-7 rounded text-xs font-medium transition-colors ${
+                      active
+                        ? 'bg-sky-600 text-white shadow-sm'
+                        : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                )
+              })}
+            </div>
+            {rightPanelTab === 'history' ? (
+              <div className="flex-1 min-h-0 p-3.5 flex flex-col overflow-hidden">
+                <HistoryPanel
+                  entries={chronologicalHistory.entries}
+                  currentIndex={chronologicalHistory.currentIndex}
+                  maxEntries={MAX_HISTORY_ENTRIES}
+                  onJump={handleJumpHistory}
+                  onUndo={handleUndo}
+                  onRedo={handleRedo}
+                />
+              </div>
+            ) : rightPanelTab === 'shortcuts' ? (
+              <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+                <div className="space-y-1">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-sky-400">
+                    단축키 안내 (Premiere Pro 호환)
+                  </h3>
+                  <p className="text-[11px] text-zinc-500">
+                    클립을 선택하지 않아도 언제든 단축키를 확인할 수 있습니다.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-semibold text-zinc-300">
+                    재생 · 탐색
+                  </p>
+                  <ul className="space-y-1 text-[11px] text-zinc-400">
+                    <li>• Space / K / L: 재생 · 일시정지</li>
+                    <li>• F (재생 중): 2배속 / 정속 토글</li>
+                    <li>• ← / → (Shift: 5프레임): 프레임 이동</li>
+                    <li>• ↑ / ↓: 이전 / 다음 클립 경계 이동</li>
+                    <li>• Home / End: 처음 / 끝으로 이동</li>
+                  </ul>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-zinc-800/80">
+                  <p className="text-[11px] font-semibold text-zinc-300">
+                    편집 · 타임라인
+                  </p>
+                  <ul className="space-y-1 text-[11px] text-zinc-400">
+                    <li>• Q / W (또는 [ / ]): 클립 왼쪽 / 오른쪽 자르기</li>
+                    <li>• Ctrl+K (또는 S): 클립 분리하기</li>
+                    <li>• E (Esc 취소): 구간 들어내기 (시작/종료)</li>
+                    <li>• T: 캡션 추가</li>
+                    <li>• Ctrl+C / Ctrl+V / Alt+드래그: 복사 · 붙여넣기</li>
+                    <li>• Ctrl+Z / Ctrl+Shift+Z: 실행 취소 · 다시 실행</li>
+                    <li>• Delete / Backspace: 선택 항목 삭제</li>
+                  </ul>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-zinc-800/80">
+                  <p className="text-[11px] font-semibold text-zinc-300">
+                    보기 · 프로젝트
+                  </p>
+                  <ul className="space-y-1 text-[11px] text-zinc-400">
+                    <li>• = / - / \: 타임라인 확대 · 축소 · 맞춤</li>
+                    <li>• ` (백틱): 전체화면 미리보기</li>
+                    <li>• Ctrl+S: 프로젝트 저장</li>
+                    <li>• Ctrl+M: 현재 비율 FHD 내보내기</li>
+                  </ul>
+                </div>
+              </div>
+            ) : (
             <div className="flex-1 overflow-y-auto p-3.5 space-y-5">
           {/* Multi-Selection Batch Edit Inspector */}
           {multiSelection.videoIds.length + multiSelection.textIds.length > 1 && (
@@ -4866,7 +5111,7 @@ function Editor() {
                       variant="outline"
                       className="border-zinc-700 text-zinc-200 text-[11px]"
                       onClick={() => {
-                        pushHistory()
+                        pushHistory('다중 비디오 꽉 채우기')
                         const vSet = new Set(multiSelection.videoIds)
                         setVideoClips((prev) =>
                           prev.map((c) =>
@@ -4883,7 +5128,7 @@ function Editor() {
                       variant="outline"
                       className="border-zinc-700 text-zinc-200 text-[11px]"
                       onClick={() => {
-                        pushHistory()
+                        pushHistory('다중 비디오 원본 비율')
                         const vSet = new Set(multiSelection.videoIds)
                         setVideoClips((prev) =>
                           prev.map((c) =>
@@ -4907,7 +5152,7 @@ function Editor() {
                             variant="outline"
                             className="h-6 px-1.5 text-[11px] font-mono border-zinc-700 text-zinc-200"
                             onClick={() => {
-                              pushHistory()
+                              pushHistory(`다중 비디오 회전 (${deg}°)`)
                               const vSet = new Set(multiSelection.videoIds)
                               setVideoClips((prev) =>
                                 prev.map((c) =>
@@ -4932,7 +5177,7 @@ function Editor() {
                           variant="outline"
                           className="h-6 text-[11px] border-zinc-700"
                           onClick={() => {
-                            pushHistory()
+                            pushHistory('다중 비디오 좌우 반전')
                             const vSet = new Set(multiSelection.videoIds)
                             setVideoClips((prev) =>
                               prev.map((c) =>
@@ -4951,7 +5196,7 @@ function Editor() {
                           variant="outline"
                           className="h-6 text-[11px] border-zinc-700"
                           onClick={() => {
-                            pushHistory()
+                            pushHistory('다중 비디오 반전 해제')
                             const vSet = new Set(multiSelection.videoIds)
                             setVideoClips((prev) =>
                               prev.map((c) =>
@@ -4976,7 +5221,7 @@ function Editor() {
                         variant="outline"
                         className="h-6 text-[11px] border-zinc-700"
                         onClick={() => {
-                          pushHistory()
+                          pushHistory('다중 비디오 음소거')
                           const vSet = new Set(multiSelection.videoIds)
                           setVideoClips((prev) =>
                             prev.map((c) =>
@@ -4993,7 +5238,7 @@ function Editor() {
                         variant="outline"
                         className="h-6 text-[11px] border-zinc-700"
                         onClick={() => {
-                          pushHistory()
+                          pushHistory('다중 비디오 음소거 해제')
                           const vSet = new Set(multiSelection.videoIds)
                           setVideoClips((prev) =>
                             prev.map((c) =>
@@ -5030,6 +5275,7 @@ function Editor() {
                       ]}
                       onValueChange={(raw) => {
                         const val = Array.isArray(raw) ? raw[0] : raw
+                        pushHistory('다중 비디오 볼륨', 'multi-video-volume')
                         const vSet = new Set(multiSelection.videoIds)
                         setVideoClips((prev) =>
                           prev.map((c) =>
@@ -5064,6 +5310,7 @@ function Editor() {
                           const raw = Number(e.target.value)
                           if (!Number.isFinite(raw)) return
                           const val = Math.max(12, Math.min(500, raw))
+                          pushHistory('다중 캡션 글자 크기', 'multi-text-fontSize')
                           setTextClips((prev) =>
                             prev.map((t) =>
                               tSet.has(t.id)
@@ -5086,6 +5333,7 @@ function Editor() {
                       value={[Math.max(12, Math.min(500, batchFontSize))]}
                       onValueChange={(raw) => {
                         const val = Array.isArray(raw) ? raw[0] : raw
+                        pushHistory('다중 캡션 글자 크기', 'multi-text-fontSize')
                         setTextClips((prev) =>
                           prev.map((t) =>
                             tSet.has(t.id)
@@ -5109,6 +5357,7 @@ function Editor() {
                         defaultValue="#FFFFFF"
                         onChange={(e) => {
                           const val = e.target.value
+                          pushHistory('다중 캡션 글자색', 'multi-text-defaultColor')
                           setTextClips((prev) =>
                             prev.map((t) =>
                               tSet.has(t.id) ? { ...t, defaultColor: val } : t,
@@ -5125,6 +5374,7 @@ function Editor() {
                         defaultValue="#000000"
                         onChange={(e) => {
                           const val = e.target.value
+                          pushHistory('다중 캡션 외곽선색', 'multi-text-strokeColor')
                           setTextClips((prev) =>
                             prev.map((t) =>
                               tSet.has(t.id) ? { ...t, strokeColor: val } : t,
@@ -5164,7 +5414,7 @@ function Editor() {
                                 : 'border-zinc-700 text-zinc-300'
                             }`}
                             onClick={() => {
-                              pushHistory()
+                              pushHistory(`다중 캡션 가로 정렬 (${opt.label})`)
                               setTextClips((prev) =>
                                 prev.map((t) =>
                                   tSet.has(t.id)
@@ -5212,7 +5462,7 @@ function Editor() {
                                 : 'border-zinc-700 text-zinc-300'
                             }`}
                             onClick={() => {
-                              pushHistory()
+                              pushHistory(`다중 캡션 세로 정렬 (${opt.label})`)
                               setTextClips((prev) =>
                                 prev.map((t) =>
                                   tSet.has(t.id) ? { ...t, y: opt.y } : t,
@@ -5262,7 +5512,9 @@ function Editor() {
                         ? 'bg-sky-500 text-white text-xs'
                         : 'border-zinc-700 text-zinc-300 text-xs'
                     }
-                    onClick={() =>
+                    onClick={() => {
+                      if (selectedVideoClip.fitMode === 'cover') return
+                      pushHistory('화면 맞춤 (Cover)')
                       setVideoClips((prev) =>
                         prev.map((c) =>
                           c.id === selectedVideoClip.id
@@ -5270,7 +5522,7 @@ function Editor() {
                             : c,
                         ),
                       )
-                    }
+                    }}
                   >
                     꽉 채우기 (Cover)
                   </Button>
@@ -5287,7 +5539,9 @@ function Editor() {
                         ? 'bg-sky-500 text-white text-xs'
                         : 'border-zinc-700 text-zinc-300 text-xs'
                     }
-                    onClick={() =>
+                    onClick={() => {
+                      if (selectedVideoClip.fitMode === 'contain') return
+                      pushHistory('화면 맞춤 (Fit)')
                       setVideoClips((prev) =>
                         prev.map((c) =>
                           c.id === selectedVideoClip.id
@@ -5295,7 +5549,7 @@ function Editor() {
                             : c,
                         ),
                       )
-                    }
+                    }}
                   >
                     전체 보기 (Fit)
                   </Button>
@@ -5326,7 +5580,7 @@ function Editor() {
                         }`}
                         onClick={() => {
                           if (active) return
-                          pushHistory()
+                          pushHistory(`비디오 회전 (${deg}°)`)
                           setVideoClips((prev) =>
                             prev.map((c) =>
                               c.id === selectedVideoClip.id
@@ -5348,7 +5602,7 @@ function Editor() {
                     variant="outline"
                     className="h-7 text-xs border-zinc-700 text-zinc-200 hover:bg-zinc-800"
                     onClick={() => {
-                      pushHistory()
+                      pushHistory('비디오 90° 회전')
                       setVideoClips((prev) =>
                         prev.map((c) =>
                           c.id === selectedVideoClip.id
@@ -5377,7 +5631,7 @@ function Editor() {
                         : 'border-zinc-700 text-zinc-200 hover:bg-zinc-800'
                     }`}
                     onClick={() => {
-                      pushHistory()
+                      pushHistory('비디오 좌우 반전')
                       setVideoClips((prev) =>
                         prev.map((c) =>
                           c.id === selectedVideoClip.id
@@ -5407,6 +5661,7 @@ function Editor() {
                   value={[selectedVideoClip.scale]}
                   onValueChange={(raw) => {
                     const val = Array.isArray(raw) ? raw[0] : raw
+                    pushHistory('비디오 확대/축소', `v-scale:${selectedVideoClip.id}`)
                     setVideoClips((prev) =>
                       prev.map((c) =>
                         c.id === selectedVideoClip.id
@@ -5432,6 +5687,7 @@ function Editor() {
                   value={[selectedVideoClip.offsetX]}
                   onValueChange={(raw) => {
                     const val = Array.isArray(raw) ? raw[0] : raw
+                    pushHistory('비디오 좌우 위치', `v-panx:${selectedVideoClip.id}`)
                     setVideoClips((prev) =>
                       prev.map((c) =>
                         c.id === selectedVideoClip.id
@@ -5457,6 +5713,7 @@ function Editor() {
                   value={[selectedVideoClip.offsetY]}
                   onValueChange={(raw) => {
                     const val = Array.isArray(raw) ? raw[0] : raw
+                    pushHistory('비디오 상하 위치', `v-pany:${selectedVideoClip.id}`)
                     setVideoClips((prev) =>
                       prev.map((c) =>
                         c.id === selectedVideoClip.id
@@ -5475,7 +5732,8 @@ function Editor() {
                   </Label>
                   <Switch
                     checked={selectedVideoClip.muted}
-                    onCheckedChange={(checked) =>
+                    onCheckedChange={(checked) => {
+                      pushHistory(checked ? '비디오 음소거' : '비디오 음소거 해제')
                       setVideoClips((prev) =>
                         prev.map((c) =>
                           c.id === selectedVideoClip.id
@@ -5483,7 +5741,7 @@ function Editor() {
                             : c,
                         ),
                       )
-                    }
+                    }}
                   />
                 </div>
                 {!selectedVideoClip.muted && (
@@ -5500,6 +5758,7 @@ function Editor() {
                         value={[selectedVideoClip.volume]}
                         onValueChange={(raw) => {
                           const val = Array.isArray(raw) ? raw[0] : raw
+                          pushHistory('비디오 볼륨', `v-vol:${selectedVideoClip.id}`)
                           setVideoClips((prev) =>
                             prev.map((c) =>
                               c.id === selectedVideoClip.id
@@ -5787,7 +6046,7 @@ function Editor() {
                                   variant="ghost"
                                   className="h-5 px-1.5 text-[10px] text-red-400 hover:text-red-300 hover:bg-red-950/30"
                                   onClick={() => {
-                                    pushHistory()
+                                    pushHistory('마스크 삭제')
                                     setVideoClips((prev) =>
                                       prev.map((c) =>
                                         c.id === selectedVideoClip.id
@@ -5820,6 +6079,7 @@ function Editor() {
                                   step={1}
                                   onValueChange={(val) => {
                                     const v = Array.isArray(val) ? val[0] : (val as number)
+                                    pushHistory('마스크 Feather 조절', `mask-feather:${mask.id}`)
                                     if (mask.mode === 'blur') {
                                       setLastBlurFeatherPx(v)
                                     } else {
@@ -5867,7 +6127,11 @@ function Editor() {
                                           }`}
                                           onClick={() => {
                                             if (active) return
-                                            pushHistory()
+                                            pushHistory(
+                                              opt.invert
+                                                ? '블러 마스크 반전 (바깥)'
+                                                : '블러 마스크 (안쪽)',
+                                            )
                                             setVideoClips((prev) =>
                                               prev.map((c) =>
                                                 c.id === selectedVideoClip.id
@@ -5908,6 +6172,7 @@ function Editor() {
                                       step={2}
                                       onValueChange={(val) => {
                                         const v = Array.isArray(val) ? val[0] : (val as number)
+                                        pushHistory('블러 마스크 강도', `mask-blur:${mask.id}`)
                                         setLastBlurPx(v)
                                         setVideoClips((prev) =>
                                           prev.map((c) =>
@@ -6005,7 +6270,12 @@ function Editor() {
                               </span>
                               <Switch
                                 checked={Boolean(selectedVideoClip.useAiCleanAudio)}
-                                onCheckedChange={(checked) =>
+                                onCheckedChange={(checked) => {
+                                  pushHistory(
+                                    checked
+                                      ? 'AI 음성 분리 적용'
+                                      : 'AI 음성 분리 해제',
+                                  )
                                   setVideoClips((prev) =>
                                     prev.map((c) =>
                                       c.id === selectedVideoClip.id
@@ -6013,7 +6283,7 @@ function Editor() {
                                         : c,
                                     ),
                                   )
-                                }
+                                }}
                               />
                             </div>
 
@@ -6042,6 +6312,10 @@ function Editor() {
                                       const val = Array.isArray(raw)
                                         ? raw[0]
                                         : raw
+                                      pushHistory(
+                                        'AI 충격음 보존 조절',
+                                        `ai-transient:${selectedVideoClip.assetId}`,
+                                      )
                                       const asset =
                                         assets[selectedVideoClip.assetId]
                                       const remixed = asset
@@ -6092,6 +6366,10 @@ function Editor() {
                                       const val = Array.isArray(raw)
                                         ? raw[0]
                                         : raw
+                                      pushHistory(
+                                        'AI 배경음 블렌드 조절',
+                                        `ai-ambience:${selectedVideoClip.assetId}`,
+                                      )
                                       const asset =
                                         assets[selectedVideoClip.assetId]
                                       const remixed = asset
@@ -6371,7 +6649,7 @@ function Editor() {
                             variant="outline"
                             className="w-full h-7 text-[11px] border-cyan-700/60 text-cyan-300 hover:bg-cyan-950/40"
                             onClick={() => {
-                              pushHistory()
+                              pushHistory('아웃포커싱 전체 클립 적용')
                               setVideoClips((prev) =>
                                 prev.map((c) => ({
                                   ...c,
@@ -6420,7 +6698,8 @@ function Editor() {
                     variant="outline"
                     disabled={(selectedTextClip.layer ?? 0) <= 0}
                     className="h-6 px-1.5 text-[11px] border-zinc-700 text-zinc-300"
-                    onClick={() =>
+                    onClick={() => {
+                      pushHistory('캡션 레이어 아래로')
                       setTextClips((prev) =>
                         prev.map((t) =>
                           t.id === selectedTextClip.id
@@ -6428,7 +6707,7 @@ function Editor() {
                             : t,
                         ),
                       )
-                    }
+                    }}
                     title="아래 레이어로 이동"
                   >
                     -
@@ -6441,7 +6720,8 @@ function Editor() {
                     size="xs"
                     variant="outline"
                     className="h-6 px-1.5 text-[11px] border-zinc-700 text-zinc-300"
-                    onClick={() =>
+                    onClick={() => {
+                      pushHistory('캡션 레이어 위로')
                       setTextClips((prev) =>
                         prev.map((t) =>
                           t.id === selectedTextClip.id
@@ -6449,7 +6729,7 @@ function Editor() {
                             : t,
                         ),
                       )
-                    }
+                    }}
                     title="위 레이어로 이동"
                   >
                     +
@@ -6459,13 +6739,18 @@ function Editor() {
 
               <PerCharColorEditor
                 clip={selectedTextClip}
-                onChange={(patch) =>
+                onChange={(patch) => {
+                  const keys = Object.keys(patch).sort().join(',')
+                  const label = keys.includes('text')
+                    ? '캡션 내용 수정'
+                    : '캡션 색상 수정'
+                  pushHistory(label, `text-edit:${selectedTextClip.id}:${keys}`)
                   setTextClips((prev) =>
                     prev.map((t) =>
                       t.id === selectedTextClip.id ? { ...t, ...patch } : t,
                     ),
                   )
-                }
+                }}
               />
               {selectedTextClip.isTimer && (
                 <div className="space-y-2.5 rounded-md border border-emerald-800/50 bg-emerald-950/20 p-2.5">
@@ -6489,7 +6774,7 @@ function Editor() {
                       onChange={(e) => {
                         const raw = e.target.value.trim()
                         if (raw === '') {
-                          pushHistory()
+                          pushHistory('타이머 종료 시간 해제')
                           setTextClips((prev) =>
                             prev.map((t) =>
                               t.id === selectedTextClip.id
@@ -6501,7 +6786,7 @@ function Editor() {
                         }
                         const val = Number(raw)
                         if (!Number.isFinite(val)) return
-                        pushHistory()
+                        pushHistory('타이머 종료 시간 입력', `timer-end:${selectedTextClip.id}`)
                         setTextClips((prev) =>
                           prev.map((t) =>
                             t.id === selectedTextClip.id
@@ -6526,6 +6811,7 @@ function Editor() {
                     ]}
                     onValueChange={(raw) => {
                       const val = Array.isArray(raw) ? raw[0] : raw
+                      pushHistory('타이머 종료 시간 조절', `timer-end:${selectedTextClip.id}`)
                       setTextClips((prev) =>
                         prev.map((t) =>
                           t.id === selectedTextClip.id
@@ -6542,7 +6828,7 @@ function Editor() {
                       variant="outline"
                       disabled={playhead < selectedTextClip.timelineStart}
                       onClick={() => {
-                        pushHistory()
+                        pushHistory('타이머 종료 시간 지정')
                         const stopAt = Number(
                           Math.max(
                             0,
@@ -6567,7 +6853,7 @@ function Editor() {
                       variant="ghost"
                       disabled={selectedTextClip.timerEndSec === undefined}
                       onClick={() => {
-                        pushHistory()
+                        pushHistory('타이머 종료 시간 해제')
                         setTextClips((prev) =>
                           prev.map((t) =>
                             t.id === selectedTextClip.id
@@ -6628,7 +6914,7 @@ function Editor() {
                             onChange={(e) => {
                               const nextVal = Number(e.target.value)
                               if (!Number.isFinite(nextVal)) return
-                              pushHistory()
+                              pushHistory('카운터 시작 숫자 변경', `counter-start:${selectedTextClip.id}`)
                               setCounterMarkStep(0)
                               setTextClips((prev) =>
                                 prev.map((t) =>
@@ -6656,7 +6942,7 @@ function Editor() {
                             onChange={(e) => {
                               const nextVal = Number(e.target.value)
                               if (!Number.isFinite(nextVal)) return
-                              pushHistory()
+                              pushHistory('카운터 종료 숫자 변경', `counter-end:${selectedTextClip.id}`)
                               setCounterMarkStep(0)
                               setTextClips((prev) =>
                                 prev.map((t) =>
@@ -6704,7 +6990,7 @@ function Editor() {
                                   : 'border-zinc-700 text-zinc-300'
                               }`}
                               onClick={() => {
-                                pushHistory()
+                                pushHistory(`카운터 포맷 (${preset.label})`)
                                 setTextClips((prev) =>
                                   prev.map((t) =>
                                     t.id === selectedTextClip.id
@@ -6749,7 +7035,7 @@ function Editor() {
                                     : 'border-zinc-700 text-zinc-300'
                                 }`}
                                 onClick={() => {
-                                  pushHistory()
+                                  pushHistory(`카운터 효과 (${fx.label})`)
                                   setTextClips((prev) =>
                                     prev.map((t) =>
                                       t.id === selectedTextClip.id
@@ -6776,7 +7062,7 @@ function Editor() {
                             className="h-7 flex-1 text-[11px] border-cyan-600/60 bg-cyan-950/50 hover:bg-cyan-900/60 text-cyan-200 disabled:opacity-45"
                             onClick={() => {
                               if (!canMarkAtPlayhead) return
-                              pushHistory()
+                              pushHistory(`카운터 "${nextMarkValue}" 시점 찍기`)
                               const nextBounds =
                                 setCounterBoundaryAndRedistributeRest(
                                   cBounds,
@@ -6806,7 +7092,7 @@ function Editor() {
                             disabled={stepCount <= 1 || !selectedTextClip.counterBoundaries}
                             className="h-7 px-2 text-[11px] border-zinc-700 text-zinc-300 hover:bg-zinc-800"
                             onClick={() => {
-                              pushHistory()
+                              pushHistory('카운터 구간 균등 분배')
                               setCounterMarkStep(0)
                               setTextClips((prev) =>
                                 prev.map((t) =>
@@ -6875,6 +7161,10 @@ function Editor() {
                                       value={[cBounds[idx]]}
                                       onValueChange={(raw) => {
                                         const v = Array.isArray(raw) ? raw[0] : raw
+                                        pushHistory(
+                                          '카운터 구간 조절',
+                                          `counter-bound:${selectedTextClip.id}:${idx}`,
+                                        )
                                         const nextBounds = moveCounterBoundary(
                                           cBounds,
                                           idx,
@@ -6918,7 +7208,8 @@ function Editor() {
                     step={0.1}
                     min={0}
                     value={Number(selectedTextClip.timelineStart.toFixed(2))}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      pushHistory('캡션 시작 시간', `text-start:${selectedTextClip.id}`)
                       setTextClips((prev) =>
                         prev.map((t) =>
                           t.id === selectedTextClip.id
@@ -6932,7 +7223,7 @@ function Editor() {
                             : t,
                         ),
                       )
-                    }
+                    }}
                     className="h-8 bg-zinc-900 border-zinc-700 text-xs"
                   />
                 </div>
@@ -6945,7 +7236,8 @@ function Editor() {
                     step={0.1}
                     min={0.2}
                     value={Number(selectedTextClip.duration.toFixed(2))}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      pushHistory('캡션 지속 시간', `text-dur:${selectedTextClip.id}`)
                       setTextClips((prev) =>
                         prev.map((t) =>
                           t.id === selectedTextClip.id
@@ -6959,7 +7251,7 @@ function Editor() {
                             : t,
                         ),
                       )
-                    }
+                    }}
                     className="h-8 bg-zinc-900 border-zinc-700 text-xs"
                   />
                 </div>
@@ -6979,6 +7271,7 @@ function Editor() {
                         const raw = Number(e.target.value)
                         if (!Number.isFinite(raw)) return
                         const val = Math.max(12, Math.min(500, raw))
+                        pushHistory('캡션 글자 크기', `text-size:${selectedTextClip.id}`)
                         setTextClips((prev) =>
                           prev.map((t) =>
                             t.id === selectedTextClip.id
@@ -7003,6 +7296,7 @@ function Editor() {
                   value={[Math.max(12, Math.min(500, selectedTextClip.fontSize))]}
                   onValueChange={(raw) => {
                     const val = Array.isArray(raw) ? raw[0] : raw
+                    pushHistory('캡션 글자 크기', `text-size:${selectedTextClip.id}`)
                     setTextClips((prev) =>
                       prev.map((t) =>
                         t.id === selectedTextClip.id
@@ -7045,7 +7339,8 @@ function Editor() {
                               ? 'bg-violet-600 hover:bg-violet-700 text-white'
                               : 'border-zinc-700 text-zinc-300'
                           }`}
-                          onClick={() =>
+                          onClick={() => {
+                            pushHistory(`캡션 가로 정렬 (${opt.label})`)
                             setTextClips((prev) =>
                               prev.map((t) =>
                                 t.id === selectedTextClip.id
@@ -7053,7 +7348,7 @@ function Editor() {
                                   : t,
                               ),
                             )
-                          }
+                          }}
                         >
                           {opt.label}
                         </Button>
@@ -7093,7 +7388,8 @@ function Editor() {
                               ? 'bg-violet-600 hover:bg-violet-700 text-white'
                               : 'border-zinc-700 text-zinc-300'
                           }`}
-                          onClick={() =>
+                          onClick={() => {
+                            pushHistory(`캡션 세로 정렬 (${opt.label})`)
                             setTextClips((prev) =>
                               prev.map((t) =>
                                 t.id === selectedTextClip.id
@@ -7101,7 +7397,7 @@ function Editor() {
                                   : t,
                               ),
                             )
-                          }
+                          }}
                         >
                           {opt.label}
                         </Button>
@@ -7125,6 +7421,7 @@ function Editor() {
                         const raw = Number(e.target.value)
                         if (!Number.isFinite(raw)) return
                         const val = Math.max(0.05, Math.min(0.95, raw / 100))
+                        pushHistory('캡션 세로 위치', `text-y:${selectedTextClip.id}`)
                         setTextClips((prev) =>
                           prev.map((t) =>
                             t.id === selectedTextClip.id ? { ...t, y: val } : t,
@@ -7143,6 +7440,7 @@ function Editor() {
                   value={[selectedTextClip.y]}
                   onValueChange={(raw) => {
                     const val = Array.isArray(raw) ? raw[0] : raw
+                    pushHistory('캡션 세로 위치', `text-y:${selectedTextClip.id}`)
                     setTextClips((prev) =>
                       prev.map((t) =>
                         t.id === selectedTextClip.id ? { ...t, y: val } : t,
@@ -7157,7 +7455,8 @@ function Editor() {
                   <Checkbox
                     id="text-bg-box"
                     checked={Boolean(selectedTextClip.backgroundColor)}
-                    onCheckedChange={(checked) =>
+                    onCheckedChange={(checked) => {
+                      pushHistory(checked ? '자막 배경 박스 켜기' : '자막 배경 박스 끄기')
                       setTextClips((prev) =>
                         prev.map((t) =>
                           t.id === selectedTextClip.id
@@ -7170,7 +7469,7 @@ function Editor() {
                             : t,
                         ),
                       )
-                    }
+                    }}
                   />
                   <Label
                     htmlFor="text-bg-box"
@@ -7184,7 +7483,8 @@ function Editor() {
                   <input
                     type="color"
                     value={selectedTextClip.strokeColor}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      pushHistory('캡션 외곽선 색상', `text-stroke:${selectedTextClip.id}`)
                       setTextClips((prev) =>
                         prev.map((t) =>
                           t.id === selectedTextClip.id
@@ -7192,7 +7492,7 @@ function Editor() {
                             : t,
                         ),
                       )
-                    }
+                    }}
                     className="w-5 h-5 rounded bg-transparent cursor-pointer"
                   />
                 </label>
@@ -7263,7 +7563,8 @@ function Editor() {
                                   ? 'bg-amber-600 hover:bg-amber-700 text-white'
                                   : 'border-zinc-700 text-zinc-300'
                               }`}
-                              onClick={() =>
+                              onClick={() => {
+                                pushHistory(`텍스트 트랜지션 (${opt.label})`)
                                 setTextClips((prev) =>
                                   prev.map((t) =>
                                     t.id === selectedTextClip.id
@@ -7284,7 +7585,7 @@ function Editor() {
                                       : t,
                                   ),
                                 )
-                              }
+                              }}
                             >
                               {opt.label}
                             </Button>
@@ -7322,7 +7623,8 @@ function Editor() {
                                 <button
                                   key={swatch}
                                   type="button"
-                                  onClick={() =>
+                                  onClick={() => {
+                                    pushHistory('트랜지션 강조 색상')
                                     setTextClips((prev) =>
                                       prev.map((t) =>
                                         t.id === selectedTextClip.id
@@ -7330,7 +7632,7 @@ function Editor() {
                                           : t,
                                       ),
                                     )
-                                  }
+                                  }}
                                   className={`w-4 h-4 rounded-full border ${
                                     currentAccent.toLowerCase() === swatch
                                       ? 'border-white ring-1 ring-amber-400 scale-110'
@@ -7343,7 +7645,8 @@ function Editor() {
                               <input
                                 type="color"
                                 value={currentAccent}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  pushHistory('트랜지션 강조 색상', `text-accent:${selectedTextClip.id}`)
                                   setTextClips((prev) =>
                                     prev.map((t) =>
                                       t.id === selectedTextClip.id
@@ -7354,7 +7657,7 @@ function Editor() {
                                         : t,
                                     ),
                                   )
-                                }
+                                }}
                                 className="w-5 h-5 rounded bg-transparent cursor-pointer"
                               />
                             </div>
@@ -7379,6 +7682,7 @@ function Editor() {
                                   const raw = Number(e.target.value)
                                   if (!Number.isFinite(raw)) return
                                   const val = Math.max(0.05, Math.min(5, raw))
+                                  pushHistory('트랜지션 유지 시간', `text-trans-dur:${selectedTextClip.id}`)
                                   setTextClips((prev) =>
                                     prev.map((t) =>
                                       t.id === selectedTextClip.id
@@ -7399,6 +7703,7 @@ function Editor() {
                             value={[selectedTextClip.transitionDuration ?? DEFAULT_TRANSITION_DURATION]}
                             onValueChange={(raw) => {
                               const val = Array.isArray(raw) ? raw[0] : raw
+                              pushHistory('트랜지션 유지 시간', `text-trans-dur:${selectedTextClip.id}`)
                               setTextClips((prev) =>
                                 prev.map((t) =>
                                   t.id === selectedTextClip.id
@@ -7424,7 +7729,8 @@ function Editor() {
                             ) : (
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={() => {
+                                  pushHistory('트랜지션 위치 유지 초기화')
                                   setTextClips((prev) =>
                                     prev.map((t) =>
                                       t.id === selectedTextClip.id
@@ -7436,7 +7742,7 @@ function Editor() {
                                         : t,
                                     ),
                                   )
-                                }
+                                }}
                                 className="text-[10px] text-sky-400 hover:text-sky-300 underline"
                               >
                                 현재 위치 유지
@@ -7464,7 +7770,8 @@ function Editor() {
                                           ? 'bg-amber-600 hover:bg-amber-700 text-white'
                                           : 'border-zinc-700 text-zinc-300'
                                       }`}
-                                      onClick={() =>
+                                      onClick={() => {
+                                        pushHistory(`트랜지션 시작 위치 (${pos.label})`)
                                         setTextClips((prev) =>
                                           prev.map((t) =>
                                             t.id === selectedTextClip.id
@@ -7475,7 +7782,7 @@ function Editor() {
                                               : t,
                                           ),
                                         )
-                                      }
+                                      }}
                                     >
                                       {pos.label}
                                     </Button>
@@ -7503,7 +7810,8 @@ function Editor() {
                                           ? 'bg-sky-600 hover:bg-sky-700 text-white'
                                           : 'border-zinc-700 text-zinc-300'
                                       }`}
-                                      onClick={() =>
+                                      onClick={() => {
+                                        pushHistory(`트랜지션 마지막 위치 (${pos.label})`)
                                         setTextClips((prev) =>
                                           prev.map((t) =>
                                             t.id === selectedTextClip.id
@@ -7514,7 +7822,7 @@ function Editor() {
                                               : t,
                                           ),
                                         )
-                                      }
+                                      }}
                                     >
                                       {pos.label}
                                     </Button>
@@ -7551,7 +7859,8 @@ function Editor() {
                                       ? 'bg-amber-600 hover:bg-amber-700 text-white'
                                       : 'border-zinc-700 text-zinc-300'
                                   }`}
-                                  onClick={() =>
+                                  onClick={() => {
+                                    pushHistory(`트랜지션 종료 후 (${opt.label})`)
                                     setTextClips((prev) =>
                                       prev.map((t) =>
                                         t.id === selectedTextClip.id
@@ -7559,7 +7868,7 @@ function Editor() {
                                           : t,
                                       ),
                                     )
-                                  }
+                                  }}
                                 >
                                   {opt.label}
                                 </Button>
@@ -7596,7 +7905,7 @@ function Editor() {
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        pushHistory()
+                                        pushHistory('페이드아웃 기본 타이밍')
                                         setTextClips((prev) =>
                                           prev.map((t) =>
                                             t.id === selectedTextClip.id
@@ -7621,7 +7930,7 @@ function Editor() {
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        pushHistory()
+                                        pushHistory('페이드아웃 트랜지션 후 타이밍')
                                         const nextDur = Number(
                                           Math.min(
                                             1,
@@ -7654,7 +7963,7 @@ function Editor() {
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        pushHistory()
+                                        pushHistory('페이드아웃 클립 끝 타이밍')
                                         const nextDur = Number(
                                           curFadeDur.toFixed(2),
                                         )
@@ -7710,6 +8019,7 @@ function Editor() {
                                               raw,
                                             ),
                                           )
+                                          pushHistory('페이드아웃 시작 시간', `fade-start:${selectedTextClip.id}`)
                                           setTextClips((prev) =>
                                             prev.map((t) =>
                                               t.id === selectedTextClip.id
@@ -7736,6 +8046,7 @@ function Editor() {
                                       const val = Array.isArray(raw)
                                         ? raw[0]
                                         : raw
+                                      pushHistory('페이드아웃 시작 시간', `fade-start:${selectedTextClip.id}`)
                                       setTextClips((prev) =>
                                         prev.map((t) =>
                                           t.id === selectedTextClip.id
@@ -7773,6 +8084,7 @@ function Editor() {
                                               raw,
                                             ),
                                           )
+                                          pushHistory('페이드아웃 듀레이션', `fade-dur:${selectedTextClip.id}`)
                                           setTextClips((prev) =>
                                             prev.map((t) =>
                                               t.id === selectedTextClip.id
@@ -7813,6 +8125,7 @@ function Editor() {
                                       const val = Array.isArray(raw)
                                         ? raw[0]
                                         : raw
+                                      pushHistory('페이드아웃 듀레이션', `fade-dur:${selectedTextClip.id}`)
                                       setTextClips((prev) =>
                                         prev.map((t) =>
                                           t.id === selectedTextClip.id
@@ -7849,11 +8162,12 @@ function Editor() {
                 </h3>
                 <Switch
                   checked={musicClip.enabled}
-                  onCheckedChange={(checked) =>
+                  onCheckedChange={(checked) => {
+                    pushHistory(checked ? '배경 음악 활성화' : '배경 음악 비활성화')
                     setMusicClip((prev) =>
                       prev ? { ...prev, enabled: checked } : prev,
                     )
-                  }
+                  }}
                 />
               </div>
               <p className="text-xs text-zinc-400 truncate">{musicClip.name}</p>
@@ -7869,7 +8183,8 @@ function Editor() {
                     min={0}
                     max={15}
                     value={musicClip.fadeInSec}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      pushHistory('배경 음악 페이드인', 'music-fadein')
                       setMusicClip((prev) =>
                         prev
                           ? {
@@ -7881,7 +8196,7 @@ function Editor() {
                             }
                           : prev,
                       )
-                    }
+                    }}
                     className="h-8 bg-zinc-900 border-zinc-700 text-xs"
                   />
                 </div>
@@ -7895,7 +8210,8 @@ function Editor() {
                     min={0}
                     max={15}
                     value={musicClip.fadeOutSec}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      pushHistory('배경 음악 페이드아웃', 'music-fadeout')
                       setMusicClip((prev) =>
                         prev
                           ? {
@@ -7907,7 +8223,7 @@ function Editor() {
                             }
                           : prev,
                       )
-                    }
+                    }}
                     className="h-8 bg-zinc-900 border-zinc-700 text-xs"
                   />
                 </div>
@@ -7927,6 +8243,7 @@ function Editor() {
                   value={[musicClip.volume]}
                   onValueChange={(raw) => {
                     const val = Array.isArray(raw) ? raw[0] : raw
+                    pushHistory('배경 음악 볼륨', 'music-volume')
                     setMusicClip((prev) =>
                       prev ? { ...prev, volume: val } : prev,
                     )
@@ -7938,11 +8255,14 @@ function Editor() {
                 <Checkbox
                   id="music-loop"
                   checked={musicClip.loop}
-                  onCheckedChange={(checked) =>
+                  onCheckedChange={(checked) => {
+                    pushHistory(
+                      checked ? '배경 음악 반복 켜기' : '배경 음악 반복 끄기',
+                    )
                     setMusicClip((prev) =>
                       prev ? { ...prev, loop: Boolean(checked) } : prev,
                     )
-                  }
+                  }}
                 />
                 <Label
                   htmlFor="music-loop"
@@ -7954,31 +8274,22 @@ function Editor() {
             </div>
           )}
 
-          {!selectedVideoClip && !selectedTextClip && !musicClip && (
-            <div className="text-xs text-zinc-500 space-y-2 py-4">
-              <p className="font-medium text-zinc-400">
-                단축키 안내 (Premiere Pro 호환)
-              </p>
-              <ul className="space-y-1 text-[11px]">
-                <li>• Space / K / L: 재생 · 일시정지</li>
-                <li>• F (재생 중): 2배속 / 정속 토글</li>
-                <li>• Q / W: 클립 왼쪽 / 오른쪽 자르기</li>
-                <li>• Ctrl+K (또는 S): 클립 분리하기</li>
-                <li>• E (Esc 취소): 구간 들어내기 (시작/종료)</li>
-                <li>• ← / → (Shift: 5프레임): 프레임 이동</li>
-                <li>• ↑ / ↓: 이전 / 다음 클립 경계 이동</li>
-                <li>• Home / End: 처음 / 끝으로 이동</li>
-                <li>• = / - / \: 타임라인 확대 · 축소 · 맞춤</li>
-                <li>• ` (백틱): 전체화면 미리보기</li>
-                <li>• T: 캡션 추가</li>
-                <li>• Ctrl+M: 현재 비율 FHD 내보내기</li>
-                <li>• Ctrl+C / Ctrl+V / Alt+드래그: 복사 · 붙여넣기</li>
-                <li>• Ctrl+Z / Ctrl+Shift+Z: 실행 취소 · 다시 실행</li>
-                <li>• Delete: 선택 항목 삭제</li>
-              </ul>
+          {multiSelection.videoIds.length + multiSelection.textIds.length <= 1 &&
+            !selectedVideoClip &&
+            !selectedTextClip &&
+            !musicClip && (
+              <div className="text-xs text-zinc-500 space-y-2 py-8 text-center">
+                <p className="text-zinc-400 font-medium">
+                  선택된 클립이 없습니다
+                </p>
+                <p className="text-[11px] leading-relaxed">
+                  타임라인에서 비디오, 캡션 또는 배경 음악 클립을 클릭하면 여기에서
+                  세부 속성을 편집할 수 있습니다.
+                </p>
+              </div>
+            )}
             </div>
-          )}
-            </div>
+            )}
           </aside>
         )}
       </div>
@@ -8028,7 +8339,7 @@ function Editor() {
           )
         }
         onDeleteSelected={handleDeleteSelected}
-        onBeginDrag={pushHistory}
+        onBeginDrag={(label) => pushHistory(label ?? '타임라인 편집')}
         onMoveVideoClip={(id, nextStart) =>
           setVideoClips((prev) =>
             prev.map((c) =>

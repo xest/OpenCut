@@ -1,5 +1,7 @@
 export type AspectRatio = '16:9' | '9:16'
 
+export const DEFAULT_ASPECT_RATIO: AspectRatio = '16:9'
+
 export const DEFAULT_FPS = 30
 export const DEFAULT_TRANSITION_DURATION = 2
 

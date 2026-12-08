@@ -1,4 +1,14 @@
+import {
+  MAX_HISTORY_ENTRIES,
+  parseHistoryData,
+  sanitizeHistoryEntryForSave,
+  stripRuntimeVideoClipFields,
+  trimHistoryForLimit,
+  type ProjectHistoryData,
+} from './historyOps'
 import type { AspectRatio, MediaAsset, MusicClip, TextClip, VideoClip } from './types'
+
+export { MAX_HISTORY_ENTRIES, type ProjectHistoryData }
 
 export interface ProjectAssetManifest {
   id: string
@@ -21,6 +31,7 @@ export interface ProjectFileV1 {
   videoClips: VideoClip[]
   textClips: TextClip[]
   musicClip: MusicClip | null
+  history?: ProjectHistoryData
 }
 
 const AUTOSAVE_DB_NAME = 'myopencut_db'
@@ -61,6 +72,7 @@ export function serializeProject(params: {
   videoClips: VideoClip[]
   textClips: TextClip[]
   musicClip: MusicClip | null
+  history?: ProjectHistoryData
 }): ProjectFileV1 {
   const manifestAssets: ProjectAssetManifest[] = Object.values(params.assets).map(
     (a) => ({
@@ -76,20 +88,35 @@ export function serializeProject(params: {
     }),
   )
 
+  let serializedHistory: ProjectHistoryData | undefined
+  if (params.history) {
+    const trimmed = trimHistoryForLimit(
+      params.history.undo,
+      params.history.redo,
+      MAX_HISTORY_ENTRIES,
+    )
+    serializedHistory = {
+      undo: trimmed.undo.map(sanitizeHistoryEntryForSave),
+      redo: trimmed.redo.map(sanitizeHistoryEntryForSave),
+      ...(params.history.currentLabel
+        ? { currentLabel: params.history.currentLabel }
+        : {}),
+      ...(typeof params.history.currentTimestamp === 'number'
+        ? { currentTimestamp: params.history.currentTimestamp }
+        : {}),
+    }
+  }
+
   return {
     version: 1,
     savedAt: new Date().toISOString(),
     aspectRatio: params.aspectRatio,
     playhead: params.playhead,
     assets: manifestAssets,
-    videoClips: params.videoClips.map((c) => ({
-      ...c,
-      // Blob URLs cannot be serialized across sessions
-      aiCleanAudioUrl: undefined,
-      useAiCleanAudio: false,
-    })),
+    videoClips: stripRuntimeVideoClipFields(params.videoClips),
     textClips: params.textClips,
     musicClip: params.musicClip,
+    ...(serializedHistory ? { history: serializedHistory } : {}),
   }
 }
 
@@ -245,6 +272,7 @@ export function parseProjectJson(raw: string): ProjectFileV1 {
   if (data.version !== 1 || !Array.isArray(data.videoClips)) {
     throw new Error('올바른 KrembleCut 프로젝트 파일(.json)이 아닙니다.')
   }
+  const history = parseHistoryData(data.history, MAX_HISTORY_ENTRIES)
   return {
     version: 1,
     savedAt: data.savedAt ?? new Date().toISOString(),
@@ -254,6 +282,7 @@ export function parseProjectJson(raw: string): ProjectFileV1 {
     videoClips: data.videoClips,
     textClips: Array.isArray(data.textClips) ? data.textClips : [],
     musicClip: data.musicClip ?? null,
+    ...(history ? { history } : {}),
   }
 }
 
