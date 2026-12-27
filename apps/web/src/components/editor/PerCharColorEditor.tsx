@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Button } from '#/components/ui/button'
 import { Label } from '#/components/ui/label'
 import { Textarea } from '#/components/ui/textarea'
+import { getEditorFont, resolveEffectiveFontWeight } from '#/editor/fonts'
 import type { TextClip } from '#/editor/types'
 
 const QUICK_COLORS = [
@@ -174,8 +175,20 @@ export function PerCharColorEditor({
       </div>
 
       <div className="space-y-2 rounded-md border border-zinc-800 bg-zinc-950/60 p-2.5">
-        {chars.length > 0 && (
-          <div className="rounded bg-zinc-900/90 border border-zinc-800/80 px-2.5 py-1.5 text-sm font-bold leading-snug whitespace-pre-wrap break-words">
+        {chars.length > 0 && (() => {
+          const previewFont = getEditorFont(clip.fontFamily)
+          const previewWeight = resolveEffectiveFontWeight(
+            previewFont,
+            clip.fontWeight,
+          )
+          return (
+            <div
+              className="rounded bg-zinc-900/90 border border-zinc-800/80 px-2.5 py-1.5 text-sm font-bold leading-snug whitespace-pre-wrap break-words"
+              style={{
+                fontFamily: previewFont.cssFamily,
+                fontWeight: previewWeight,
+              }}
+            >
             {chars.map((ch, idx) => {
               const isSelected =
                 selectedCount > 0 && idx >= cpRange.start && idx < cpRange.end
@@ -193,7 +206,8 @@ export function PerCharColorEditor({
               )
             })}
           </div>
-        )}
+          )
+        })()}
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="flex flex-wrap gap-1.5">

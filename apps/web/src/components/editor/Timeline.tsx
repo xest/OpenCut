@@ -30,6 +30,8 @@ import {
   getCounterBoundaries,
   getCounterStepValues,
   getNearestZoomIndex,
+  getSegmentedCaptionBoundaries,
+  getTextLayerLabel,
   moveCounterBoundary,
   stepTimelineZoom,
 } from '#/editor/timelineOps'
@@ -70,6 +72,17 @@ interface TimelineProps {
   onAddTimerText?: () => void
   onAddCounterText?: () => void
   onUpdateCounterBoundaries?: (id: string, nextBoundaries: number[]) => void
+  activeCaptionSegment?: { clipId: string; segmentIndex: number } | null
+  onSelectCaptionSegment?: (
+    clipId: string,
+    segmentIndex: number,
+    seekToSec?: number,
+  ) => void
+  onUpdateCaptionBoundary?: (
+    clipId: string,
+    boundaryIndex: number,
+    nextNorm: number,
+  ) => void
   onDeleteSelected: () => void
   onBeginDrag?: (label?: string) => void
   onMoveVideoClip: (id: string, nextStart: number) => void
@@ -129,6 +142,9 @@ export function Timeline({
   onAddTimerText,
   onAddCounterText,
   onUpdateCounterBoundaries,
+  activeCaptionSegment = null,
+  onSelectCaptionSegment,
+  onUpdateCaptionBoundary,
   onDeleteSelected,
   onBeginDrag,
   onMoveVideoClip,
@@ -171,6 +187,15 @@ export function Timeline({
   } | null>(null)
   const [snapLineTime, setSnapLineTime] = useState<number | null>(null)
   const counterDragRef = useRef<{
+    clipId: string
+    boundaryIdx: number
+    startX: number
+    origBoundaries: number[]
+    clipStart: number
+    clipDuration: number
+    clipWidthPx: number
+  } | null>(null)
+  const captionBoundaryDragRef = useRef<{
     clipId: string
     boundaryIdx: number
     startX: number
@@ -609,6 +634,16 @@ export function Timeline({
   }
 
   const hasVideoSelection = selection?.kind === 'video'
+  const selectedTextForSplit =
+    selection?.kind === 'text'
+      ? textClips.find((t) => t.id === selection.id)
+      : undefined
+  const canSplitSelectedText = Boolean(
+    selectedTextForSplit &&
+      !lockedCaptionLayers.includes(selectedTextForSplit.layer ?? 0) &&
+      selectedTextForSplit.defaultRole !== 'title',
+  )
+  const canSplit = hasVideoSelection || canSplitSelectedText
 
   return (
     <div className="flex flex-col w-full min-w-0 overflow-hidden border-t border-zinc-800 bg-zinc-950 select-none">
@@ -644,10 +679,10 @@ export function Timeline({
             type="button"
             size="sm"
             variant="outline"
-            disabled={!hasVideoSelection}
+            disabled={!canSplit}
             onClick={onSplit}
             className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-100"
-            title="플레이헤드 위치에서 클립 분리하기 (단축키: Ctrl+K 또는 S)"
+            title="플레이헤드 위치에서 영상 클립 또는 캡션 구간 분리하기 (단축키: Ctrl+K 또는 S)"
           >
             <Scissors className="w-3.5 h-3.5 mr-1 text-amber-400" />
             분리
@@ -870,6 +905,7 @@ export function Timeline({
           {!collapsed && displayedTextLayers.map((layerIdx) => {
             const isHidden = hiddenCaptionLayers.includes(layerIdx)
             const isLocked = lockedCaptionLayers.includes(layerIdx)
+            const isTitleLayer = layerIdx === 0
             return (
               <div
                 key={`text-label-${layerIdx}`}
@@ -880,7 +916,13 @@ export function Timeline({
                   isLocked
                     ? 'cursor-not-allowed bg-zinc-900/70 text-zinc-400'
                     : 'cursor-pointer hover:bg-zinc-800/40'
-                } ${isHidden ? 'text-zinc-500' : 'text-violet-300'}`}
+                } ${
+                  isHidden
+                    ? 'text-zinc-500'
+                    : isTitleLayer
+                      ? 'text-amber-300'
+                      : 'text-violet-300'
+                }`}
                 title={
                   isLocked
                     ? '잠긴 트랙 (자물쇠를 눌러 잠금 해제)'
@@ -892,7 +934,9 @@ export function Timeline({
                   checked={!isHidden}
                   onClick={(e) => e.stopPropagation()}
                   onChange={() => onToggleCaptionLayerHidden?.(layerIdx)}
-                  className="h-3.5 w-3.5 accent-violet-500 cursor-pointer shrink-0"
+                  className={`h-3.5 w-3.5 cursor-pointer shrink-0 ${
+                    isTitleLayer ? 'accent-amber-500' : 'accent-violet-500'
+                  }`}
                   title="캡션 레이어 보이기/숨기기"
                 />
                 <button
@@ -912,10 +956,12 @@ export function Timeline({
                     <Unlock className="w-3 h-3" />
                   )}
                 </button>
-                <Type className="w-3 h-3 shrink-0" />
-                <span className="truncate">
-                  {textLayerCount > 1 ? `캡션 ${layerIdx + 1}` : '캡션'}
-                </span>
+                {isTitleLayer ? (
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Type className="w-3 h-3 shrink-0" />
+                )}
+                <span className="truncate">{getTextLayerLabel(layerIdx)}</span>
               </div>
             )
           })}
@@ -1138,6 +1184,11 @@ export function Timeline({
                     const isSelected =
                       (selection?.kind === 'text' && selection.id === t.id) ||
                       isClipInMulti('text', t.id)
+                    const isAutoSyncedDefault = Boolean(t.defaultRole)
+                    const isSegmentedCaption =
+                      Array.isArray(t.captionSegments) &&
+                      t.captionSegments.length > 0
+                    const isLocked = lockedCaptionLayers.includes(layerIdx)
                     const left = t.timelineStart * pxPerSec
                     const width = Math.max(24, t.duration * pxPerSec)
                     return (
@@ -1147,12 +1198,14 @@ export function Timeline({
                         tabIndex={0}
                         data-clip-kind="text"
                         data-clip-id={t.id}
-                        data-clip-locked={
-                          lockedCaptionLayers.includes(layerIdx)
-                            ? 'true'
-                            : 'false'
-                        }
-                        onPointerDown={(e) =>
+                        data-clip-locked={isLocked ? 'true' : 'false'}
+                        onPointerDown={(e) => {
+                          if (isAutoSyncedDefault) {
+                            e.stopPropagation()
+                            if (isLocked) return
+                            onSelect({ kind: 'text', id: t.id })
+                            return
+                          }
                           startClipDrag(
                             e,
                             'text',
@@ -1162,17 +1215,27 @@ export function Timeline({
                             t.layer ?? 0,
                             'move',
                           )
+                        }}
+                        onPointerMove={
+                          isAutoSyncedDefault ? undefined : moveClipDrag
                         }
-                        onPointerMove={moveClipDrag}
-                        onPointerUp={endClipDrag}
-                        onPointerCancel={endClipDrag}
+                        onPointerUp={
+                          isAutoSyncedDefault ? undefined : endClipDrag
+                        }
+                        onPointerCancel={
+                          isAutoSyncedDefault ? undefined : endClipDrag
+                        }
                         style={{ left: `${left}px`, width: `${width}px` }}
                         className={`group absolute top-1 bottom-1 rounded ${
-                          t.isCounter ? 'px-0 overflow-hidden' : 'px-2.5'
+                          t.isCounter || isSegmentedCaption
+                            ? 'px-0 overflow-hidden'
+                            : 'px-2.5 overflow-hidden'
                         } flex items-center text-left text-xs truncate border transition-colors ${
-                          lockedCaptionLayers.includes(layerIdx)
+                          isLocked
                             ? 'opacity-65 cursor-not-allowed'
-                            : 'cursor-grab active:cursor-grabbing'
+                            : isAutoSyncedDefault
+                              ? 'cursor-pointer'
+                              : 'cursor-grab active:cursor-grabbing'
                         } ${
                           isSelected
                             ? t.isDynamic
@@ -1191,6 +1254,7 @@ export function Timeline({
                                   : 'bg-violet-950/60 border-violet-700/60 text-violet-200 hover:border-violet-500'
                         }`}
                       >
+                        {!isAutoSyncedDefault && (
                         <div
                           onPointerDown={(e) =>
                             startClipDrag(
@@ -1208,7 +1272,7 @@ export function Timeline({
                           onPointerCancel={endClipDrag}
                           onDoubleClick={(e) => {
                             e.stopPropagation()
-                            if (lockedCaptionLayers.includes(layerIdx)) return
+                            if (isLocked) return
                             const targetVideo =
                               findActiveVideoClip(videoClips, playhead) ??
                               videoClips.find(
@@ -1226,7 +1290,176 @@ export function Timeline({
                           className="absolute left-0 top-0 bottom-0 z-30 w-2 cursor-ew-resize hover:bg-violet-400/50 rounded-l"
                           title="왼쪽 경계 드래그로 시작/길이 조절 (더블클릭: 현재 영상 클립 왼쪽 맞춤)"
                         />
-                        {t.isCounter ? (
+                        )}
+                        {t.defaultRole === 'title' &&
+                          (t.transition ?? 'none') !== 'none' && (
+                            <div
+                              className="pointer-events-none absolute left-0 top-0 bottom-0 z-0 bg-amber-400/20 border-r border-amber-300/80"
+                              style={{
+                                width: `${
+                                  Math.min(
+                                    t.duration,
+                                    Math.max(
+                                      0.05,
+                                      t.transitionDuration ??
+                                        DEFAULT_TRANSITION_DURATION,
+                                    ),
+                                  ) * pxPerSec
+                                }px`,
+                              }}
+                            />
+                          )}
+                        {isSegmentedCaption ? (
+                          (() => {
+                            const segs = t.captionSegments ?? []
+                            const sBounds = getSegmentedCaptionBoundaries(
+                              segs.length,
+                              t.captionBoundaries,
+                            )
+                            return (
+                              <>
+                                <div className="absolute inset-0">
+                                  {segs.map((seg, idx) => {
+                                    const sB = idx === 0 ? 0 : sBounds[idx - 1]
+                                    const eB =
+                                      idx === segs.length - 1 ? 1 : sBounds[idx]
+                                    const segStartSec =
+                                      t.timelineStart + sB * t.duration
+                                    const segEndSec =
+                                      t.timelineStart + eB * t.duration
+                                    const isActiveSeg =
+                                      isSelected &&
+                                      activeCaptionSegment?.clipId === t.id &&
+                                      activeCaptionSegment.segmentIndex === idx
+                                    const cellW = (eB - sB) * width
+                                    return (
+                                      <div
+                                        key={seg.id}
+                                        onPointerDown={(e) => {
+                                          e.stopPropagation()
+                                          if (isLocked) return
+                                          const playheadOutside =
+                                            playhead < segStartSec - 0.001 ||
+                                            playhead >= segEndSec - 0.001
+                                          onSelectCaptionSegment?.(
+                                            t.id,
+                                            idx,
+                                            playheadOutside
+                                              ? segStartSec
+                                              : undefined,
+                                          )
+                                        }}
+                                        style={{
+                                          left: `${sB * 100}%`,
+                                          width: `${(eB - sB) * 100}%`,
+                                        }}
+                                        className={`absolute top-0 bottom-0 flex items-center px-1.5 text-[11px] truncate transition-colors ${
+                                          isActiveSeg
+                                            ? 'bg-violet-400/35 text-white ring-1 ring-inset ring-violet-200/80'
+                                            : idx % 2 === 1
+                                              ? 'bg-violet-400/10'
+                                              : ''
+                                        } ${
+                                          isLocked
+                                            ? 'cursor-not-allowed'
+                                            : 'cursor-pointer hover:bg-violet-400/20'
+                                        }`}
+                                        title={`구간 ${idx + 1}: ${seg.text || '(빈 구간)'} (${segStartSec.toFixed(2)}s ~ ${segEndSec.toFixed(2)}s)`}
+                                      >
+                                        {cellW >= 24 && (
+                                          <span className="truncate pointer-events-none">
+                                            {seg.text || '(빈 구간)'}
+                                          </span>
+                                        )}
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                                {!isLocked &&
+                                  sBounds.map((b, bIdx) => (
+                                    <div
+                                      key={`sdiv-${t.id}-${bIdx}`}
+                                      onPointerDown={(e) => {
+                                        e.stopPropagation()
+                                        onSelect({ kind: 'text', id: t.id })
+                                        onBeginDrag?.('캡션 구간 조절')
+                                        e.currentTarget.setPointerCapture(
+                                          e.pointerId,
+                                        )
+                                        captionBoundaryDragRef.current = {
+                                          clipId: t.id,
+                                          boundaryIdx: bIdx,
+                                          startX: e.clientX,
+                                          origBoundaries: sBounds,
+                                          clipStart: t.timelineStart,
+                                          clipDuration: t.duration,
+                                          clipWidthPx: Math.max(20, width),
+                                        }
+                                      }}
+                                      onPointerMove={(e) => {
+                                        const cd = captionBoundaryDragRef.current
+                                        if (
+                                          !cd ||
+                                          cd.clipId !== t.id ||
+                                          cd.boundaryIdx !== bIdx
+                                        ) {
+                                          return
+                                        }
+                                        e.stopPropagation()
+                                        const rawNorm =
+                                          cd.origBoundaries[bIdx] +
+                                          (e.clientX - cd.startX) / cd.clipWidthPx
+                                        let snappedNorm = rawNorm
+                                        let snapTargetTime: number | null = null
+                                        const rawTime =
+                                          cd.clipStart + rawNorm * cd.clipDuration
+                                        const snapDistSec =
+                                          8 / Math.max(1, pxPerSec)
+                                        let bestDist = snapDistSec
+                                        const candidates = [
+                                          playhead,
+                                          ...videoClips.flatMap((v) => [
+                                            v.timelineStart,
+                                            v.timelineStart + v.duration,
+                                          ]),
+                                        ]
+                                        for (const target of candidates) {
+                                          const dist = Math.abs(rawTime - target)
+                                          if (dist < bestDist) {
+                                            bestDist = dist
+                                            snapTargetTime = target
+                                            snappedNorm =
+                                              (target - cd.clipStart) /
+                                              Math.max(0.05, cd.clipDuration)
+                                          }
+                                        }
+                                        setSnapLineTime(snapTargetTime)
+                                        onUpdateCaptionBoundary?.(
+                                          t.id,
+                                          bIdx,
+                                          snappedNorm,
+                                        )
+                                      }}
+                                      onPointerUp={(e) => {
+                                        e.stopPropagation()
+                                        captionBoundaryDragRef.current = null
+                                        setSnapLineTime(null)
+                                      }}
+                                      onPointerCancel={() => {
+                                        captionBoundaryDragRef.current = null
+                                        setSnapLineTime(null)
+                                      }}
+                                      style={{ left: `${b * 100}%` }}
+                                      className="group/sdiv absolute top-0 bottom-0 z-20 w-2.5 -ml-[5px] cursor-col-resize flex justify-center"
+                                      title={`경계 드래그: 구간 ${bIdx + 1} ↔ 구간 ${bIdx + 2} 시간 조절`}
+                                    >
+                                      <div className="w-[1.5px] h-full bg-violet-300/80 group-hover/sdiv:bg-white transition-colors" />
+                                    </div>
+                                  ))}
+                              </>
+                            )
+                          })()
+                        ) : t.isCounter ? (
                           (() => {
                             const cStart = t.counterStart ?? 1
                             const cEnd = t.counterEnd ?? 5
@@ -1383,6 +1616,7 @@ export function Timeline({
                             </span>
                           </>
                         )}
+                        {!isAutoSyncedDefault && (
                         <div
                           onPointerDown={(e) =>
                             startClipDrag(
@@ -1400,7 +1634,7 @@ export function Timeline({
                           onPointerCancel={endClipDrag}
                           onDoubleClick={(e) => {
                             e.stopPropagation()
-                            if (lockedCaptionLayers.includes(layerIdx)) return
+                            if (isLocked) return
                             const targetVideo =
                               findActiveVideoClip(videoClips, playhead) ??
                               videoClips.find(
@@ -1421,6 +1655,7 @@ export function Timeline({
                           className="absolute right-0 top-0 bottom-0 z-30 w-2 cursor-ew-resize hover:bg-violet-400/50 rounded-r"
                           title="오른쪽 경계 드래그로 길이 조절 (더블클릭: 현재 영상 클립 오른쪽 맞춤)"
                         />
+                        )}
                       </div>
                     )
                   })}

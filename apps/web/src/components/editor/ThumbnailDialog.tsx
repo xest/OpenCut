@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Download, Image as ImageIcon, Pipette, X } from 'lucide-react'
+import { FontSelect } from '#/components/editor/FontSelect'
 import { PerCharColorEditor } from '#/components/editor/PerCharColorEditor'
 import { Button } from '#/components/ui/button'
 import { Checkbox } from '#/components/ui/checkbox'
@@ -11,6 +12,7 @@ import {
 } from '#/components/ui/dialog'
 import { Label } from '#/components/ui/label'
 import { Slider } from '#/components/ui/slider'
+import { DEFAULT_FONT_ID, ensureTextClipsFontsLoaded } from '#/editor/fonts'
 import { saveBlobWithPicker, saveFileInDirectory } from '#/editor/projectStorage'
 import {
   renderThumbnailFrame,
@@ -50,7 +52,7 @@ interface ThumbnailDialogProps {
   projectBaseName?: string
 }
 
-const THUMB_PREFS_KEY = 'myopencut.thumbnail.prefs.v2'
+const THUMB_PREFS_KEY = 'myopencut.thumbnail.prefs.v3'
 
 export function ThumbnailDialog({
   open,
@@ -82,6 +84,7 @@ export function ThumbnailDialog({
     overrideTextColor: '#FFFFFF',
     overrideCharColors: {},
     overrideStrokeColor: '#000000',
+    overrideFontFamily: DEFAULT_FONT_ID,
     placementMode: 'safe-fill',
     gridPosition: 'center',
     gridFontSize: 110,
@@ -237,7 +240,53 @@ export function ThumbnailDialog({
     setIsPickingSpotColor(false)
   }
 
-  const handleDownload = () => {
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    const fontClips: Array<{
+      fontFamily?: string
+      fontWeight?: number
+      text?: string
+    }> = [...activeTexts]
+    if (options.overrideTextEnabled) {
+      fontClips.push({
+        fontFamily: options.overrideFontFamily,
+        fontWeight: 700,
+        text: options.overrideText,
+      })
+    }
+    if (fontClips.length === 0) return
+    void ensureTextClipsFontsLoaded(fontClips).then(() => {
+      if (!cancelled) setRenderTick((t) => t + 1)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    open,
+    activeTexts,
+    options.overrideTextEnabled,
+    options.overrideFontFamily,
+    options.overrideText,
+  ])
+
+  const handleDownload = async () => {
+    const fontClips: Array<{
+      fontFamily?: string
+      fontWeight?: number
+      text?: string
+    }> = [...activeTexts]
+    if (options.overrideTextEnabled) {
+      fontClips.push({
+        fontFamily: options.overrideFontFamily,
+        fontWeight: 700,
+        text: options.overrideText,
+      })
+    }
+    if (fontClips.length > 0) {
+      await ensureTextClipsFontsLoaded(fontClips)
+    }
+
     const outCanvas = document.createElement('canvas')
     outCanvas.width = preset.width
     outCanvas.height = preset.height
@@ -298,7 +347,8 @@ export function ThumbnailDialog({
     defaultColor: options.overrideTextColor,
     charColors: options.overrideCharColors ?? {},
     fontSize: options.gridFontSize,
-    fontWeight: 800,
+    fontWeight: 700,
+    fontFamily: options.overrideFontFamily,
     strokeColor: options.overrideStrokeColor,
     strokeWidth: 6,
     backgroundColor: '',
@@ -609,6 +659,19 @@ export function ThumbnailDialog({
                       }))
                     }
                   />
+
+                  <div className="space-y-1">
+                    <Label className="text-xs text-zinc-300">폰트</Label>
+                    <FontSelect
+                      value={options.overrideFontFamily ?? DEFAULT_FONT_ID}
+                      onChange={(fontId) =>
+                        setOptions((prev) => ({
+                          ...prev,
+                          overrideFontFamily: fontId,
+                        }))
+                      }
+                    />
+                  </div>
 
                   {/* Placement Mode */}
                   <div className="grid grid-cols-2 gap-1.5">

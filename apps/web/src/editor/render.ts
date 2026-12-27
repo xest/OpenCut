@@ -1,5 +1,7 @@
+import { buildCanvasFontString } from './fonts'
 import {
   formatCounterDisplayText,
+  resolveCaptionSegmentAtTime,
   resolveCounterStateAtTime,
 } from './timelineOps'
 import {
@@ -465,19 +467,31 @@ export function drawTextClip(
   clip: TextClip,
   currentTime?: number,
 ) {
-  if (!clip.text && !clip.isTimer && !clip.isCounter) return
+  const activeSegment =
+    clip.captionSegments && clip.captionSegments.length > 0
+      ? resolveCaptionSegmentAtTime(clip, currentTime ?? clip.timelineStart)
+      : null
+  const effectiveText = activeSegment ? activeSegment.segment.text : clip.text
+  const effectiveCharColors = activeSegment
+    ? activeSegment.segment.charColors
+    : clip.charColors
+  if (!effectiveText && !clip.isTimer && !clip.isCounter) return
   const unitScale = Math.min(width, height) / 1080
   const fontSize = Math.max(12, clip.fontSize * unitScale)
   const lineHeight = fontSize * 1.25
 
   ctx.save()
-  ctx.font = `${clip.fontWeight} ${fontSize}px "Inter Variable", "Noto Sans KR", sans-serif`
+  ctx.font = buildCanvasFontString(clip.fontFamily, clip.fontWeight, fontSize)
   ctx.textAlign = 'left'
   ctx.textBaseline = 'middle'
 
   const rawTransition = clip.transition ?? 'none'
   const transition: TextTransitionType =
     (rawTransition as string) === 'blur-in' ? 'blur-reveal' : rawTransition
+
+  const transitionOriginTime = activeSegment
+    ? activeSegment.segmentStartSec
+    : clip.timelineStart
 
   const tState =
     transition !== 'none' && currentTime !== undefined
@@ -487,7 +501,7 @@ export function drawTextClip(
           transitionEndBehavior: clip.transitionEndBehavior,
           fadeOutStart: clip.fadeOutStart,
           fadeOutDuration: clip.fadeOutDuration,
-          elapsed: Math.max(0, currentTime - clip.timelineStart),
+          elapsed: Math.max(0, currentTime - transitionOriginTime),
         })
       : null
 
@@ -507,14 +521,14 @@ export function drawTextClip(
           currentTime ?? clip.timelineStart,
         )
         const timerStr = formatStopwatchTime(elapsed)
-        if (clip.text.includes('00:00.00')) {
-          return clip.text.replace('00:00.00', timerStr)
+        if (effectiveText.includes('00:00.00')) {
+          return effectiveText.replace('00:00.00', timerStr)
         }
-        return clip.text || timerStr
+        return effectiveText || timerStr
       })()
     : counterState
-      ? formatCounterDisplayText(clip.text, counterState.value)
-      : clip.text
+      ? formatCounterDisplayText(effectiveText, counterState.value)
+      : effectiveText
 
   if (!clip.isCounter && transition === 'number-counter' && tState) {
     displayText = formatNumberCounterText(displayText, tState.revealProgress)
@@ -548,7 +562,7 @@ export function drawTextClip(
     !useTabularDigits &&
     !isPerCharTransition &&
     Math.abs(letterSpacingPx) < 0.05 &&
-    Object.keys(clip.charColors).length === 0
+    Object.keys(effectiveCharColors).length === 0
 
   // Measure each line first so 9-grid and background box stay exact
   const digitAdvance = useTabularDigits ? ctx.measureText('8').width : 0
@@ -722,7 +736,7 @@ export function drawTextClip(
         ctx.strokeStyle = clip.strokeColor || '#000000'
         ctx.strokeText(ch, drawX, drawY)
       }
-      ctx.fillStyle = clip.charColors[gIdx] ?? clip.defaultColor
+      ctx.fillStyle = effectiveCharColors[gIdx] ?? clip.defaultColor
       ctx.fillText(ch, drawX, drawY)
       cursorX += chW + (i < chars.length - 1 ? letterSpacingPx : 0)
       gIdx += ch.length
@@ -822,7 +836,7 @@ export function drawTextClip(
 
     if (counterState.prevValue !== null && sp < 0.99) {
       const prevLines = formatCounterDisplayText(
-        clip.text,
+        effectiveText,
         counterState.prevValue,
       ).split('\n')
       let prevOffset = 0
@@ -967,7 +981,7 @@ export function drawTextClip(
             ctx.strokeStyle = clip.strokeColor || '#000000'
             ctx.strokeText(ch, drawX, drawY)
           }
-          ctx.fillStyle = clip.charColors[gIdx] ?? clip.defaultColor
+          ctx.fillStyle = effectiveCharColors[gIdx] ?? clip.defaultColor
           ctx.fillText(ch, drawX, drawY)
           cursorX += chW + (i < chars.length - 1 ? letterSpacingPx : 0)
           gIdx += ch.length
@@ -1055,7 +1069,7 @@ export function drawTextClip(
       const isTimerDigit = useTabularDigits && ch >= '0' && ch <= '9'
       const chW = isTimerDigit ? digitAdvance : rawW
       const drawX = isTimerDigit ? cursorX + (digitAdvance - rawW) / 2 : cursorX
-      const color = clip.charColors[globalCharIndex] ?? clip.defaultColor
+      const color = effectiveCharColors[globalCharIndex] ?? clip.defaultColor
 
       if (transition === 'typewriter' && tState) {
         if (seqCharIndex < typewriterVisibleCount) {
@@ -2120,7 +2134,7 @@ export function renderThumbnailFrame(params: {
 
       while (low <= high) {
         const mid = Math.floor((low + high) / 2)
-        ctx.font = `800 ${mid}px "Inter Variable", "Noto Sans KR", sans-serif`
+        ctx.font = buildCanvasFontString(options.overrideFontFamily, 700, mid)
         const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width))
         const totalH = lines.length * mid * 1.18
         if (maxW <= safe.w * 0.96 && totalH <= safe.h * 0.94) {
@@ -2151,7 +2165,7 @@ export function renderThumbnailFrame(params: {
     if (vAlign === 'top') startY = anchorY + lineHeight / 2
     if (vAlign === 'bottom') startY = anchorY - totalHeight + lineHeight / 2
 
-    ctx.font = `800 ${fontSize}px "Inter Variable", "Noto Sans KR", sans-serif`
+    ctx.font = buildCanvasFontString(options.overrideFontFamily, 700, fontSize)
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
     ctx.lineJoin = 'round'

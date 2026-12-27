@@ -130,6 +130,17 @@ export type CounterStepEffectType =
   | 'blur-reveal'
   | 'tilt'
 
+export type DefaultCaptionRole = 'title' | 'bottom-caption' | 'top-caption'
+
+export interface CaptionSegment {
+  id: string
+  text: string
+  charColors: Record<number, string>
+  linkedVideoClipId?: string
+  manualRightBoundary?: boolean
+  manualRightOffsetFromVideoStart?: number
+}
+
 export interface TextClip {
   id: string
   text: string
@@ -138,6 +149,7 @@ export interface TextClip {
   charColors: Record<number, string>
   fontSize: number // in 1080p-relative px
   fontWeight: number
+  fontFamily?: string
   strokeColor: string
   strokeWidth: number
   backgroundColor: string // '' or 'rgba(...)'
@@ -147,6 +159,10 @@ export interface TextClip {
   x: number // 0..1 normalized
   y: number // 0..1 normalized
   align: 'left' | 'center' | 'right'
+  defaultRole?: DefaultCaptionRole
+  captionSegments?: CaptionSegment[]
+  captionBoundaries?: number[]
+  syncSegmentsToVideoClips?: boolean
   isDynamic?: boolean
   isTimer?: boolean
   timerEndSec?: number // elapsed seconds where timer stops and holds final value (undefined = count until clip end)
@@ -202,6 +218,7 @@ export interface ThumbnailOptions {
   overrideTextColor: string
   overrideCharColors?: Record<number, string>
   overrideStrokeColor: string
+  overrideFontFamily?: string
   placementMode: 'safe-fill' | 'grid-9'
   gridPosition: NineGridPosition
   gridFontSize: number

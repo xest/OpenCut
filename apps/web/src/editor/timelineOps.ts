@@ -1,4 +1,10 @@
-import type { MusicClip, TextClip, VideoClip } from './types'
+import {
+  DEFAULT_TRANSITION_DURATION,
+  type CaptionSegment,
+  type MusicClip,
+  type TextClip,
+  type VideoClip,
+} from './types'
 
 const MIN_CLIP_DURATION = 0.1
 
@@ -746,4 +752,766 @@ export function formatCounterDisplayText(template: string, value: number): strin
     return String(value)
   }
   return `${template} ${value}`
+}
+
+const MIN_CAPTION_SEGMENT_GAP_SEC = 0.05
+const CAPTION_SYNC_EPS = 1e-5
+
+export function getTextLayerLabel(layerIdx: number): string {
+  if (layerIdx === 0) return '타이틀'
+  if (layerIdx === 1) return '하단 캡션'
+  if (layerIdx === 2) return '상단 캡션'
+  return `캡션 ${layerIdx + 1}`
+}
+
+export function getTitleTransitionEndTime(textClips: TextClip[]): number | null {
+  const titleClip = textClips.find((t) => t.defaultRole === 'title')
+  if (!titleClip) return null
+  if ((titleClip.transition ?? 'none') === 'none') {
+    return titleClip.timelineStart
+  }
+  const transDur = Math.max(
+    MIN_CAPTION_SEGMENT_GAP_SEC,
+    titleClip.transitionDuration ?? DEFAULT_TRANSITION_DURATION,
+  )
+  return titleClip.timelineStart + transDur
+}
+
+export function getSegmentedCaptionBoundaries(
+  segmentCount: number,
+  rawBoundaries?: number[],
+): number[] {
+  if (segmentCount <= 1) return []
+  const expectedLen = segmentCount - 1
+  if (
+    Array.isArray(rawBoundaries) &&
+    rawBoundaries.length === expectedLen &&
+    rawBoundaries.every((v) => Number.isFinite(v))
+  ) {
+    const minGap = Math.min(0.005, 0.5 / segmentCount)
+    const out: number[] = []
+    let prev = 0
+    for (let i = 0; i < expectedLen; i++) {
+      const remaining = expectedLen - 1 - i
+      const minVal = prev + minGap
+      const maxVal = 1 - (remaining + 1) * minGap
+      const clamped = Math.max(minVal, Math.min(maxVal, rawBoundaries[i]))
+      out.push(clamped)
+      prev = clamped
+    }
+    return out
+  }
+  return Array.from({ length: expectedLen }, (_, i) => (i + 1) / segmentCount)
+}
+
+export function resolveCaptionSegmentAtTime(
+  clip: Pick<
+    TextClip,
+    'timelineStart' | 'duration' | 'captionSegments' | 'captionBoundaries'
+  >,
+  currentTime: number,
+): {
+  segmentIndex: number
+  segmentCount: number
+  segment: CaptionSegment
+  segmentStartSec: number
+  segmentEndSec: number
+  segmentDurationSec: number
+  boundaries: number[]
+} | null {
+  const segments = clip.captionSegments
+  if (!segments || segments.length === 0) return null
+  const segmentCount = segments.length
+  const boundaries = getSegmentedCaptionBoundaries(
+    segmentCount,
+    clip.captionBoundaries,
+  )
+  const dur = Math.max(MIN_CAPTION_SEGMENT_GAP_SEC, clip.duration)
+  const elapsed = Math.max(0, currentTime - clip.timelineStart)
+  const norm = Math.min(0.999999, elapsed / dur)
+
+  let segmentIndex = segmentCount - 1
+  for (let i = 0; i < boundaries.length; i++) {
+    if (norm < boundaries[i]) {
+      segmentIndex = i
+      break
+    }
+  }
+
+  const startB = segmentIndex === 0 ? 0 : boundaries[segmentIndex - 1]
+  const endB = segmentIndex === segmentCount - 1 ? 1 : boundaries[segmentIndex]
+  const segmentStartSec = clip.timelineStart + startB * dur
+  const segmentEndSec = clip.timelineStart + endB * dur
+  const segmentDurationSec = Math.max(
+    MIN_CAPTION_SEGMENT_GAP_SEC,
+    segmentEndSec - segmentStartSec,
+  )
+
+  return {
+    segmentIndex,
+    segmentCount,
+    segment: segments[segmentIndex],
+    segmentStartSec,
+    segmentEndSec,
+    segmentDurationSec,
+    boundaries,
+  }
+}
+
+function areCharColorsEqual(
+  a: Record<number, string>,
+  b: Record<number, string>,
+): boolean {
+  const aKeys = Object.keys(a)
+  const bKeys = Object.keys(b)
+  if (aKeys.length !== bKeys.length) return false
+  for (const k of aKeys) {
+    if (a[Number(k)] !== b[Number(k)]) return false
+  }
+  return true
+}
+
+function areCaptionSegmentsEqual(
+  a: CaptionSegment[] | undefined,
+  b: CaptionSegment[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const sa = a[i]
+    const sb = b[i]
+    if (
+      sa.id !== sb.id ||
+      sa.text !== sb.text ||
+      sa.linkedVideoClipId !== sb.linkedVideoClipId ||
+      sa.manualRightBoundary !== sb.manualRightBoundary ||
+      (sa.manualRightOffsetFromVideoStart === undefined) !==
+        (sb.manualRightOffsetFromVideoStart === undefined) ||
+      (sa.manualRightOffsetFromVideoStart !== undefined &&
+        sb.manualRightOffsetFromVideoStart !== undefined &&
+        Math.abs(
+          sa.manualRightOffsetFromVideoStart -
+            sb.manualRightOffsetFromVideoStart,
+        ) > CAPTION_SYNC_EPS) ||
+      !areCharColorsEqual(sa.charColors, sb.charColors)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function areBoundariesEqual(
+  a: number[] | undefined,
+  b: number[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (Math.abs(a[i] - b[i]) > CAPTION_SYNC_EPS) return false
+  }
+  return true
+}
+
+function getOverlapDuration(
+  aStart: number,
+  aEnd: number,
+  bStart: number,
+  bEnd: number,
+): number {
+  return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart))
+}
+
+interface CutPoint {
+  time: number
+  isManual: boolean
+  manualAnchorVideoId?: string
+  manualOffsetFromVideoStart?: number
+}
+
+function syncSegmentedCaptionClipToVideos(
+  clip: TextClip,
+  videoClips: VideoClip[],
+  spanStart: number,
+  spanEnd: number,
+  createSegmentId: () => string,
+  forceResetToVideos: boolean,
+): TextClip {
+  const safeSpanStart = Math.max(0, spanStart)
+  const safeSpanEnd = Math.max(safeSpanStart + MIN_CLIP_DURATION, spanEnd)
+  const spanDuration = safeSpanEnd - safeSpanStart
+  const sortedVideos = [...videoClips].sort(
+    (a, b) => a.timelineStart - b.timelineStart,
+  )
+  const videoById = new Map(sortedVideos.map((v) => [v.id, v]))
+
+  // Build existing segments and their old absolute time intervals
+  const rawSegments: CaptionSegment[] =
+    clip.captionSegments && clip.captionSegments.length > 0
+      ? clip.captionSegments
+      : [
+          {
+            id: createSegmentId(),
+            text: clip.text,
+            charColors: { ...clip.charColors },
+          },
+        ]
+  const oldBounds = getSegmentedCaptionBoundaries(
+    rawSegments.length,
+    clip.captionBoundaries,
+  )
+  const oldDur = Math.max(MIN_CAPTION_SEGMENT_GAP_SEC, clip.duration)
+  const oldIntervals = rawSegments.map((seg, idx) => {
+    const sB = idx === 0 ? 0 : oldBounds[idx - 1]
+    const eB = idx === rawSegments.length - 1 ? 1 : oldBounds[idx]
+    return {
+      seg,
+      oldStart: clip.timelineStart + sB * oldDur,
+      oldEnd: clip.timelineStart + eB * oldDur,
+      used: false,
+    }
+  })
+
+  // Collect manual cuts and overridden video cut pairs when preserving manual edits
+  const manualCuts: CutPoint[] = []
+  const overriddenVideoPairs = new Set<string>()
+  if (!forceResetToVideos) {
+    for (let i = 0; i < oldIntervals.length - 1; i++) {
+      const left = oldIntervals[i]
+      const right = oldIntervals[i + 1]
+      if (!left.seg.manualRightBoundary) continue
+      const anchorVideo = left.seg.linkedVideoClipId
+        ? videoById.get(left.seg.linkedVideoClipId)
+        : undefined
+      let targetTime = left.oldEnd
+      if (
+        anchorVideo &&
+        typeof left.seg.manualRightOffsetFromVideoStart === 'number'
+      ) {
+        targetTime =
+          anchorVideo.timelineStart + left.seg.manualRightOffsetFromVideoStart
+      }
+      if (
+        left.seg.linkedVideoClipId &&
+        right.seg.linkedVideoClipId &&
+        left.seg.linkedVideoClipId !== right.seg.linkedVideoClipId
+      ) {
+        overriddenVideoPairs.add(
+          `${left.seg.linkedVideoClipId}->${right.seg.linkedVideoClipId}`,
+        )
+      }
+      if (
+        targetTime > safeSpanStart + MIN_CAPTION_SEGMENT_GAP_SEC &&
+        targetTime < safeSpanEnd - MIN_CAPTION_SEGMENT_GAP_SEC
+      ) {
+        manualCuts.push({
+          time: targetTime,
+          isManual: true,
+          manualAnchorVideoId: anchorVideo?.id ?? left.seg.linkedVideoClipId,
+          manualOffsetFromVideoStart: anchorVideo
+            ? targetTime - anchorVideo.timelineStart
+            : left.seg.manualRightOffsetFromVideoStart,
+        })
+      }
+    }
+  }
+
+  // Collect unique video boundary cut points strictly inside (safeSpanStart + 0.05, safeSpanEnd - 0.05)
+  const rawVideoCutTimes: number[] = []
+  for (const v of sortedVideos) {
+    rawVideoCutTimes.push(v.timelineStart, v.timelineStart + v.duration)
+  }
+  rawVideoCutTimes.sort((a, b) => a - b)
+
+  const videoCuts: CutPoint[] = []
+  for (const t of rawVideoCutTimes) {
+    if (
+      t <= safeSpanStart + MIN_CAPTION_SEGMENT_GAP_SEC ||
+      t >= safeSpanEnd - MIN_CAPTION_SEGMENT_GAP_SEC
+    ) {
+      continue
+    }
+    if (
+      videoCuts.length > 0 &&
+      Math.abs(videoCuts[videoCuts.length - 1].time - t) <
+        MIN_CAPTION_SEGMENT_GAP_SEC
+    ) {
+      continue
+    }
+    if (!forceResetToVideos && overriddenVideoPairs.size > 0) {
+      const leftVid = findActiveVideoClip(sortedVideos, t - 0.01)?.id
+      const rightVid = findActiveVideoClip(sortedVideos, t + 0.01)?.id
+      if (
+        leftVid &&
+        rightVid &&
+        leftVid !== rightVid &&
+        overriddenVideoPairs.has(`${leftVid}->${rightVid}`)
+      ) {
+        continue
+      }
+    }
+    videoCuts.push({ time: t, isManual: false })
+  }
+
+  // Combine manual & video cuts, preferring manual cuts on near-duplicates
+  const combined = [...manualCuts, ...videoCuts].sort((a, b) => {
+    if (Math.abs(a.time - b.time) < MIN_CAPTION_SEGMENT_GAP_SEC) {
+      return a.isManual === b.isManual ? 0 : a.isManual ? -1 : 1
+    }
+    return a.time - b.time
+  })
+
+  const finalCuts: CutPoint[] = []
+  for (const cut of combined) {
+    if (
+      cut.time <= safeSpanStart + MIN_CAPTION_SEGMENT_GAP_SEC ||
+      cut.time >= safeSpanEnd - MIN_CAPTION_SEGMENT_GAP_SEC
+    ) {
+      continue
+    }
+    const last = finalCuts[finalCuts.length - 1]
+    if (last && Math.abs(last.time - cut.time) < MIN_CAPTION_SEGMENT_GAP_SEC) {
+      if (!last.isManual && cut.isManual) {
+        finalCuts[finalCuts.length - 1] = cut
+      }
+      continue
+    }
+    finalCuts.push(cut)
+  }
+
+  // Build final intervals and match existing segment text/colors
+  const edgeTimes = [safeSpanStart, ...finalCuts.map((c) => c.time), safeSpanEnd]
+  const nextSegments: CaptionSegment[] = []
+
+  for (let i = 0; i < edgeTimes.length - 1; i++) {
+    const segStart = edgeTimes[i]
+    const segEnd = edgeTimes[i + 1]
+    const mid = (segStart + segEnd) / 2
+    const coveringVideo = findActiveVideoClip(sortedVideos, mid)
+    const coveringVideoId = coveringVideo?.id
+
+    // 1. Unused old segment with matching linkedVideoClipId (max overlap)
+    let matchedIdx = -1
+    let bestOverlap = -1
+    if (coveringVideoId !== undefined) {
+      for (let j = 0; j < oldIntervals.length; j++) {
+        const cand = oldIntervals[j]
+        if (cand.used || cand.seg.linkedVideoClipId !== coveringVideoId) continue
+        const ov = getOverlapDuration(
+          segStart,
+          segEnd,
+          cand.oldStart,
+          cand.oldEnd,
+        )
+        if (ov > bestOverlap) {
+          bestOverlap = ov
+          matchedIdx = j
+        }
+      }
+    }
+
+    // 2. Unused old segment with linkedVideoClipId === undefined that overlaps
+    if (matchedIdx === -1) {
+      bestOverlap = 0
+      for (let j = 0; j < oldIntervals.length; j++) {
+        const cand = oldIntervals[j]
+        if (cand.used || cand.seg.linkedVideoClipId !== undefined) continue
+        const ov = getOverlapDuration(
+          segStart,
+          segEnd,
+          cand.oldStart,
+          cand.oldEnd,
+        )
+        if (ov > bestOverlap) {
+          bestOverlap = ov
+          matchedIdx = j
+        }
+      }
+    }
+
+    let nextSeg: CaptionSegment
+    if (matchedIdx !== -1) {
+      oldIntervals[matchedIdx].used = true
+      const base = oldIntervals[matchedIdx].seg
+      nextSeg = {
+        id: base.id,
+        text: base.text,
+        charColors: base.charColors,
+        ...(coveringVideoId !== undefined
+          ? { linkedVideoClipId: coveringVideoId }
+          : {}),
+      }
+    } else {
+      // 3. Copy text from already-used overlapping old segment (e.g. video clip split)
+      let sourceCopy: CaptionSegment | null = null
+      if (coveringVideoId !== undefined) {
+        let bestCopyOverlap = 0.01
+        for (const cand of oldIntervals) {
+          const ov = getOverlapDuration(
+            segStart,
+            segEnd,
+            cand.oldStart,
+            cand.oldEnd,
+          )
+          if (ov > bestCopyOverlap) {
+            bestCopyOverlap = ov
+            sourceCopy = cand.seg
+          }
+        }
+      }
+      if (sourceCopy) {
+        nextSeg = {
+          id: createSegmentId(),
+          text: sourceCopy.text,
+          charColors: { ...sourceCopy.charColors },
+          linkedVideoClipId: coveringVideoId,
+        }
+      } else {
+        // 4. Fresh empty segment
+        nextSeg = {
+          id: createSegmentId(),
+          text: '',
+          charColors: {},
+          ...(coveringVideoId !== undefined
+            ? { linkedVideoClipId: coveringVideoId }
+            : {}),
+        }
+      }
+    }
+
+    const rightCut = i < finalCuts.length ? finalCuts[i] : undefined
+    if (rightCut?.isManual) {
+      nextSeg.manualRightBoundary = true
+      const anchorVid = rightCut.manualAnchorVideoId
+        ? videoById.get(rightCut.manualAnchorVideoId)
+        : undefined
+      if (anchorVid) {
+        nextSeg.manualRightOffsetFromVideoStart =
+          rightCut.time - anchorVid.timelineStart
+      } else if (typeof rightCut.manualOffsetFromVideoStart === 'number') {
+        nextSeg.manualRightOffsetFromVideoStart =
+          rightCut.manualOffsetFromVideoStart
+      }
+    }
+
+    nextSegments.push(nextSeg)
+  }
+
+  const nextBoundaries = finalCuts.map(
+    (c) => (c.time - safeSpanStart) / spanDuration,
+  )
+  const fallbackText =
+    nextSegments.find((s) => s.text.length > 0)?.text ??
+    nextSegments[0]?.text ??
+    clip.text
+
+  if (
+    Math.abs(clip.timelineStart - safeSpanStart) <= CAPTION_SYNC_EPS &&
+    Math.abs(clip.duration - spanDuration) <= CAPTION_SYNC_EPS &&
+    areBoundariesEqual(clip.captionBoundaries, nextBoundaries) &&
+    areCaptionSegmentsEqual(clip.captionSegments, nextSegments) &&
+    clip.text === fallbackText
+  ) {
+    return clip
+  }
+
+  return {
+    ...clip,
+    text: fallbackText,
+    timelineStart: safeSpanStart,
+    duration: spanDuration,
+    captionSegments: nextSegments,
+    captionBoundaries: nextBoundaries,
+  }
+}
+
+export function syncDefaultCaptionTracks(
+  videoClips: VideoClip[],
+  textClips: TextClip[],
+  createSegmentId: () => string,
+): TextClip[] {
+  const videoDuration = getVideoTimelineDuration(videoClips)
+  if (videoDuration <= 0) return textClips
+  if (!textClips.some((t) => t.defaultRole !== undefined)) return textClips
+
+  const fullDuration = Math.max(MIN_CLIP_DURATION, videoDuration)
+
+  // Pass 1: sync title clip(s) to full video duration starting at 0
+  let changed = false
+  const afterTitleSync = textClips.map((clip) => {
+    if (clip.defaultRole !== 'title') return clip
+    if (
+      Math.abs(clip.timelineStart) <= CAPTION_SYNC_EPS &&
+      Math.abs(clip.duration - fullDuration) <= CAPTION_SYNC_EPS
+    ) {
+      return clip
+    }
+    changed = true
+    return {
+      ...clip,
+      timelineStart: 0,
+      duration: fullDuration,
+    }
+  })
+
+  const titleTransitionEnd = getTitleTransitionEndTime(afterTitleSync)
+  const rawStart = titleTransitionEnd ?? 0
+  const spanEnd = fullDuration
+  const spanStart = Math.max(
+    0,
+    Math.min(rawStart, Math.max(0, spanEnd - MIN_CLIP_DURATION)),
+  )
+
+  // Pass 2: sync bottom-caption & top-caption clips to [spanStart, spanEnd] and video clips
+  const finalTexts = afterTitleSync.map((clip) => {
+    if (
+      clip.defaultRole !== 'bottom-caption' &&
+      clip.defaultRole !== 'top-caption'
+    ) {
+      return clip
+    }
+    const nextClip = syncSegmentedCaptionClipToVideos(
+      clip,
+      videoClips,
+      spanStart,
+      spanEnd,
+      createSegmentId,
+      false,
+    )
+    if (nextClip !== clip) changed = true
+    return nextClip
+  })
+
+  return changed ? finalTexts : textClips
+}
+
+export function realignSegmentedCaptionToVideos(
+  clip: TextClip,
+  videoClips: VideoClip[],
+  titleTransitionEnd: number | null,
+  createSegmentId: () => string,
+): TextClip {
+  const videoDuration = getVideoTimelineDuration(videoClips)
+  const spanEnd = Math.max(
+    MIN_CLIP_DURATION,
+    videoDuration > 0 ? videoDuration : clip.timelineStart + clip.duration,
+  )
+  const rawStart = titleTransitionEnd ?? clip.timelineStart
+  const spanStart = Math.max(
+    0,
+    Math.min(rawStart, Math.max(0, spanEnd - MIN_CLIP_DURATION)),
+  )
+  return syncSegmentedCaptionClipToVideos(
+    clip,
+    videoClips,
+    spanStart,
+    spanEnd,
+    createSegmentId,
+    true,
+  )
+}
+
+export function splitSegmentedCaptionAtTime(
+  clip: TextClip,
+  playheadTime: number,
+  videoClips: VideoClip[],
+  createSegmentId: () => string,
+): { clip: TextClip; newSegmentIndex: number } | null {
+  const segments = clip.captionSegments
+  if (!segments || segments.length === 0) return null
+  const clipEnd = clip.timelineStart + clip.duration
+  if (
+    playheadTime <= clip.timelineStart + MIN_CAPTION_SEGMENT_GAP_SEC ||
+    playheadTime >= clipEnd - MIN_CAPTION_SEGMENT_GAP_SEC
+  ) {
+    return null
+  }
+  const dur = Math.max(MIN_CLIP_DURATION, clip.duration)
+  const splitNorm = (playheadTime - clip.timelineStart) / dur
+  const boundaries = getSegmentedCaptionBoundaries(
+    segments.length,
+    clip.captionBoundaries,
+  )
+  const minNormGap = MIN_CAPTION_SEGMENT_GAP_SEC / dur
+  if (
+    boundaries.some((b) => Math.abs(b - splitNorm) < minNormGap)
+  ) {
+    return null
+  }
+
+  let segIdx = segments.length - 1
+  for (let i = 0; i < boundaries.length; i++) {
+    if (splitNorm < boundaries[i]) {
+      segIdx = i
+      break
+    }
+  }
+
+  const target = segments[segIdx]
+  const coveringVideo = findActiveVideoClip(videoClips, playheadTime)
+  const leftSeg: CaptionSegment = {
+    ...target,
+    manualRightBoundary: true,
+    manualRightOffsetFromVideoStart: coveringVideo
+      ? playheadTime - coveringVideo.timelineStart
+      : undefined,
+  }
+  const rightSeg: CaptionSegment = {
+    id: createSegmentId(),
+    text: target.text,
+    charColors: { ...target.charColors },
+    ...(target.linkedVideoClipId !== undefined
+      ? { linkedVideoClipId: target.linkedVideoClipId }
+      : coveringVideo
+        ? { linkedVideoClipId: coveringVideo.id }
+        : {}),
+    ...(target.manualRightBoundary !== undefined
+      ? { manualRightBoundary: target.manualRightBoundary }
+      : {}),
+    ...(target.manualRightOffsetFromVideoStart !== undefined
+      ? {
+          manualRightOffsetFromVideoStart:
+            target.manualRightOffsetFromVideoStart,
+        }
+      : {}),
+  }
+
+  const nextSegments = [...segments]
+  nextSegments.splice(segIdx, 1, leftSeg, rightSeg)
+
+  const nextBoundaries = [...boundaries]
+  nextBoundaries.splice(segIdx, 0, splitNorm)
+
+  return {
+    clip: {
+      ...clip,
+      captionSegments: nextSegments,
+      captionBoundaries: nextBoundaries,
+    },
+    newSegmentIndex: segIdx + 1,
+  }
+}
+
+export function moveSegmentedCaptionBoundary(
+  clip: TextClip,
+  boundaryIndex: number,
+  nextNorm: number,
+  videoClips: VideoClip[],
+): TextClip {
+  const segments = clip.captionSegments
+  if (!segments || segments.length <= 1) return clip
+  const bounds = getSegmentedCaptionBoundaries(
+    segments.length,
+    clip.captionBoundaries,
+  )
+  const dur = Math.max(MIN_CLIP_DURATION, clip.duration)
+  const minGap = Math.min(0.02, MIN_CAPTION_SEGMENT_GAP_SEC / dur)
+  const nextBounds = moveCounterBoundary(bounds, boundaryIndex, nextNorm, minGap)
+  if (areBoundariesEqual(bounds, nextBounds)) return clip
+
+  const absTime = clip.timelineStart + nextBounds[boundaryIndex] * dur
+  const leftSeg = segments[boundaryIndex]
+  const rightSeg = segments[boundaryIndex + 1]
+  const leftVideo = leftSeg.linkedVideoClipId
+    ? videoClips.find((v) => v.id === leftSeg.linkedVideoClipId)
+    : undefined
+
+  const snapsToVideoBoundary =
+    Boolean(leftVideo) &&
+    leftSeg.linkedVideoClipId !== rightSeg?.linkedVideoClipId &&
+    Math.abs(absTime - ((leftVideo?.timelineStart ?? 0) + (leftVideo?.duration ?? 0))) <=
+      0.02
+
+  const nextSegments = segments.map((seg, idx) => {
+    if (idx !== boundaryIndex) return seg
+    if (snapsToVideoBoundary) {
+      return {
+        ...seg,
+        manualRightBoundary: false,
+        manualRightOffsetFromVideoStart: undefined,
+      }
+    }
+    const anchorVideo = leftVideo ?? findActiveVideoClip(videoClips, absTime)
+    return {
+      ...seg,
+      manualRightBoundary: true,
+      manualRightOffsetFromVideoStart: anchorVideo
+        ? absTime - anchorVideo.timelineStart
+        : undefined,
+    }
+  })
+
+  return {
+    ...clip,
+    captionSegments: nextSegments,
+    captionBoundaries: nextBounds,
+  }
+}
+
+export function mergeSegmentedCaptionSegment(
+  clip: TextClip,
+  segmentIndex: number,
+): { clip: TextClip; nextSegmentIndex: number } | null {
+  const segments = clip.captionSegments
+  if (!segments || segments.length <= 1) return null
+  if (segmentIndex < 0 || segmentIndex >= segments.length) return null
+
+  const boundaries = getSegmentedCaptionBoundaries(
+    segments.length,
+    clip.captionBoundaries,
+  )
+  const nextSegments = [...segments]
+  const nextBoundaries = [...boundaries]
+
+  if (segmentIndex === 0) {
+    const first = segments[0]
+    const second = segments[1]
+    const useSecondText = first.text.trim() === '' && second.text.trim() !== ''
+    const merged: CaptionSegment = {
+      ...first,
+      text: useSecondText ? second.text : first.text,
+      charColors: useSecondText ? { ...second.charColors } : first.charColors,
+      manualRightBoundary: second.manualRightBoundary,
+      manualRightOffsetFromVideoStart: second.manualRightOffsetFromVideoStart,
+    }
+    nextSegments.splice(0, 2, merged)
+    nextBoundaries.splice(0, 1)
+    return {
+      clip: {
+        ...clip,
+        text:
+          nextSegments.find((s) => s.text.length > 0)?.text ??
+          nextSegments[0]?.text ??
+          '',
+        captionSegments: nextSegments,
+        captionBoundaries: nextBoundaries,
+      },
+      nextSegmentIndex: 0,
+    }
+  }
+
+  const left = segments[segmentIndex - 1]
+  const right = segments[segmentIndex]
+  const useRightText = left.text.trim() === '' && right.text.trim() !== ''
+  const merged: CaptionSegment = {
+    ...left,
+    text: useRightText ? right.text : left.text,
+    charColors: useRightText ? { ...right.charColors } : left.charColors,
+    manualRightBoundary: right.manualRightBoundary,
+    manualRightOffsetFromVideoStart: right.manualRightOffsetFromVideoStart,
+  }
+  nextSegments.splice(segmentIndex - 1, 2, merged)
+  nextBoundaries.splice(segmentIndex - 1, 1)
+  return {
+    clip: {
+      ...clip,
+      text:
+        nextSegments.find((s) => s.text.length > 0)?.text ??
+        nextSegments[0]?.text ??
+        '',
+      captionSegments: nextSegments,
+      captionBoundaries: nextBoundaries,
+    },
+    nextSegmentIndex: segmentIndex - 1,
+  }
 }

@@ -25,6 +25,7 @@ import {
   RectangleVertical,
   RotateCw,
   Save,
+  Scissors,
   Shield,
   SkipBack,
   Sparkles,
@@ -32,6 +33,7 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { FontSelect } from '#/components/editor/FontSelect'
 import { HistoryPanel } from '#/components/editor/HistoryPanel'
 import { PerCharColorEditor } from '#/components/editor/PerCharColorEditor'
 import { ThumbnailDialog } from '#/components/editor/ThumbnailDialog'
@@ -58,6 +60,11 @@ import {
   separateSpeechWithAi,
 } from '#/editor/aiMusicRemoval'
 import { exportFhdMp4Dual } from '#/editor/exporter'
+import {
+  DEFAULT_FONT_ID,
+  ensureFontLoaded,
+  ensureTextClipsFontsLoaded,
+} from '#/editor/fonts'
 import {
   buildChronologicalHistory,
   filterHistoryByValidAssets,
@@ -104,13 +111,22 @@ import {
   getCounterBoundaries,
   getCounterStepValues,
   getProjectDuration,
+  getSegmentedCaptionBoundaries,
+  getTextLayerLabel,
+  getTitleTransitionEndTime,
   getVideoTimelineDuration,
+  mergeSegmentedCaptionSegment,
   moveCounterBoundary,
+  moveSegmentedCaptionBoundary,
+  realignSegmentedCaptionToVideos,
   removeGapsLinked,
+  resolveCaptionSegmentAtTime,
   setCounterBoundaryAndRedistributeRest,
   splitClipAtTime,
+  splitSegmentedCaptionAtTime,
   splitTextClipAtTime,
   stepTimelineZoom,
+  syncDefaultCaptionTracks,
   trimClipLeftLinked,
   trimClipRightLinked,
 } from '#/editor/timelineOps'
@@ -278,10 +294,12 @@ function Editor() {
   const [pxPerSec, setPxPerSec] = useState(50)
   const [prefsReady, setPrefsReady] = useState(false)
   const [counterMarkStep, setCounterMarkStep] = useState(0)
+  const [activeCaptionSegIndex, setActiveCaptionSegIndex] = useState(0)
 
   const selectedTextId = selection?.kind === 'text' ? selection.id : null
   useEffect(() => {
     setCounterMarkStep(0)
+    setActiveCaptionSegIndex(0)
   }, [selectedTextId])
 
   const undoStackRef = useRef<HistoryEntry[]>([])
@@ -707,6 +725,33 @@ function Editor() {
     const hidden = new Set(hiddenCaptionLayers)
     return all.filter((t) => !hidden.has(t.layer ?? 0))
   }, [textClips, playhead, hiddenCaptionLayers])
+
+  const titleSyncKey = useMemo(() => {
+    const titleClip = textClips.find((t) => t.defaultRole === 'title')
+    if (!titleClip) return ''
+    return `${titleClip.id}|${titleClip.timelineStart}|${titleClip.transition ?? 'none'}|${titleClip.transitionDuration ?? DEFAULT_TRANSITION_DURATION}`
+  }, [textClips])
+
+  useEffect(() => {
+    if (videoClips.length === 0) return
+    setTextClips((prev) => {
+      const synced = syncDefaultCaptionTracks(videoClips, prev, () =>
+        nextId('cseg'),
+      )
+      return synced === prev ? prev : synced
+    })
+  }, [videoClips, titleSyncKey])
+
+  useEffect(() => {
+    if (!selectedTextId) return
+    const clip = textClips.find((t) => t.id === selectedTextId)
+    if (!clip?.captionSegments || clip.captionSegments.length === 0) return
+    const resolved = resolveCaptionSegmentAtTime(clip, playhead)
+    if (!resolved) return
+    setActiveCaptionSegIndex((prev) =>
+      prev === resolved.segmentIndex ? prev : resolved.segmentIndex,
+    )
+  }, [playhead, selectedTextId, textClips])
 
   // Music playback with global fade-in/out (respects track mute toggle without mutating clip properties)
   const musicAudioRef = useMusicPlayer({
@@ -1716,6 +1761,30 @@ function Editor() {
     drawPreview()
   }, [drawPreview, playhead])
 
+  useEffect(() => {
+    if (activeTextClips.length === 0) return
+    let cancelled = false
+    void ensureTextClipsFontsLoaded(activeTextClips).then(() => {
+      if (!cancelled) drawPreviewRef.current()
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [activeTextClips])
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !('fonts' in document)) return
+    const fontSet = document.fonts
+    if (!fontSet || typeof fontSet.addEventListener !== 'function') return
+    const onLoadingDone = () => {
+      drawPreviewRef.current()
+    }
+    fontSet.addEventListener('loadingdone', onLoadingDone)
+    return () => {
+      fontSet.removeEventListener('loadingdone', onLoadingDone)
+    }
+  }, [])
+
   // Playback loop
   useEffect(() => {
     if (!isPlaying) {
@@ -1841,16 +1910,22 @@ function Editor() {
         setAssets((prev) => ({ ...prev, [asset.id]: asset }))
         appendVideoAssetToTimeline(asset, aspectRatio, false)
 
-        // When starting a brand new project, create 3 default 10s captions:
-        // Layer 0 (캡션 1): 전체화면 텍스트 (10s)
-        // Layer 1 (캡션 2): 하단 가운데 정렬 기본 (10s)
-        // Layer 2 (캡션 3): 상단 오른쪽 정렬 기본 (10s)
+        // When starting a brand new project, create 3 auto-synced default text layers:
+        // Layer 0 (타이틀): 전체화면 텍스트 (0 ~ 전체 영상 길이)
+        // Layer 1 (하단 캡션): 하단 가운데 정렬 (타이틀 트랜지션 종료 ~ 전체 영상 길이, 영상 클립 자동 분할)
+        // Layer 2 (상단 캡션): 상단 오른쪽 정렬 (타이틀 트랜지션 종료 ~ 전체 영상 길이, 영상 클립 자동 분할)
         if (wasEmptyProject && !createdDefaultCaptions) {
           createdDefaultCaptions = true
           const fullSize = 50
           const bottomY = aspectRatio === '9:16' ? 0.76 : 0.86
           const topY = aspectRatio === '9:16' ? 0.16 : 0.13
           const rightX = aspectRatio === '9:16' ? 0.86 : 0.92
+          const capEnd = Math.max(0.1, meta.duration)
+          const capStart = Math.min(
+            DEFAULT_TRANSITION_DURATION,
+            Math.max(0, capEnd - 0.1),
+          )
+          const capDur = Math.max(0.1, capEnd - capStart)
           const defaultCaptions: TextClip[] = [
             {
               id: nextId('text'),
@@ -1858,16 +1933,18 @@ function Editor() {
               defaultColor: '#FFFFFF',
               charColors: {},
               fontSize: fullSize,
-              fontWeight: 800,
+              fontWeight: 700,
+              fontFamily: DEFAULT_FONT_ID,
               strokeColor: '#000000',
               strokeWidth: Number((fullSize * 0.1).toFixed(1)),
               backgroundColor: '',
               timelineStart: 0,
-              duration: 10,
+              duration: capEnd,
               layer: 0,
               x: 0.5,
               y: 0.5,
               align: 'left',
+              defaultRole: 'title',
               isDynamic: true,
               transition: 'shrink',
               transitionDuration: DEFAULT_TRANSITION_DURATION,
@@ -1877,20 +1954,31 @@ function Editor() {
             },
             {
               id: nextId('text'),
-              text: '캡션을 입력하세요',
+              text: '하단 캡션',
               defaultColor: '#FFFFFF',
               charColors: {},
               fontSize: 64,
               fontWeight: 700,
+              fontFamily: DEFAULT_FONT_ID,
               strokeColor: '#000000',
               strokeWidth: 6.4,
               backgroundColor: '',
-              timelineStart: 0,
-              duration: 10,
+              timelineStart: capStart,
+              duration: capDur,
               layer: 1,
               x: 0.5,
               y: bottomY,
               align: 'center',
+              defaultRole: 'bottom-caption',
+              syncSegmentsToVideoClips: true,
+              captionSegments: [
+                {
+                  id: nextId('cseg'),
+                  text: '하단 캡션',
+                  charColors: {},
+                },
+              ],
+              captionBoundaries: [],
               transition: 'none',
             },
             {
@@ -1900,15 +1988,26 @@ function Editor() {
               charColors: {},
               fontSize: 64,
               fontWeight: 700,
+              fontFamily: DEFAULT_FONT_ID,
               strokeColor: '#000000',
               strokeWidth: 6.4,
               backgroundColor: '',
-              timelineStart: 0,
-              duration: 10,
+              timelineStart: capStart,
+              duration: capDur,
               layer: 2,
               x: rightX,
               y: topY,
               align: 'right',
+              defaultRole: 'top-caption',
+              syncSegmentsToVideoClips: true,
+              captionSegments: [
+                {
+                  id: nextId('cseg'),
+                  text: '상단 캡션',
+                  charColors: {},
+                },
+              ],
+              captionBoundaries: [],
               transition: 'none',
             },
           ]
@@ -2120,7 +2219,13 @@ function Editor() {
   const handleTrimLeft = useCallback(() => {
     if (selection?.kind === 'text') {
       const target = textClips.find((t) => t.id === selection.id)
-      if (!target || lockedCaptionLayers.includes(target.layer ?? 0)) return
+      if (
+        !target ||
+        target.defaultRole !== undefined ||
+        lockedCaptionLayers.includes(target.layer ?? 0)
+      ) {
+        return
+      }
       const tEnd = target.timelineStart + target.duration
       if (playhead <= target.timelineStart || playhead >= tEnd - 0.1) return
       pushHistory('캡션 왼쪽 자르기')
@@ -2135,10 +2240,14 @@ function Editor() {
     }
     if (selection?.kind !== 'video' || videoTrackLocked) return
     const unlockedTexts = textClips.filter(
-      (t) => !lockedCaptionLayers.includes(t.layer ?? 0),
+      (t) =>
+        t.defaultRole === undefined &&
+        !lockedCaptionLayers.includes(t.layer ?? 0),
     )
-    const lockedTexts = textClips.filter((t) =>
-      lockedCaptionLayers.includes(t.layer ?? 0),
+    const preservedTexts = textClips.filter(
+      (t) =>
+        t.defaultRole !== undefined ||
+        lockedCaptionLayers.includes(t.layer ?? 0),
     )
     const res = trimClipLeftLinked(
       videoClips,
@@ -2149,7 +2258,13 @@ function Editor() {
     if (res.nextPlayhead === null) return
     pushHistory('클립 왼쪽 자르기')
     setVideoClips(res.clips)
-    setTextClips([...res.texts, ...lockedTexts])
+    setTextClips(
+      syncDefaultCaptionTracks(
+        res.clips,
+        [...res.texts, ...preservedTexts],
+        () => nextId('cseg'),
+      ),
+    )
     setPlayhead(res.nextPlayhead)
   }, [
     selection,
@@ -2164,7 +2279,13 @@ function Editor() {
   const handleTrimRight = useCallback(() => {
     if (selection?.kind === 'text') {
       const target = textClips.find((t) => t.id === selection.id)
-      if (!target || lockedCaptionLayers.includes(target.layer ?? 0)) return
+      if (
+        !target ||
+        target.defaultRole !== undefined ||
+        lockedCaptionLayers.includes(target.layer ?? 0)
+      ) {
+        return
+      }
       const tEnd = target.timelineStart + target.duration
       if (playhead >= tEnd || playhead <= target.timelineStart + 0.1) return
       pushHistory('캡션 오른쪽 자르기')
@@ -2179,10 +2300,14 @@ function Editor() {
     }
     if (selection?.kind !== 'video' || videoTrackLocked) return
     const unlockedTexts = textClips.filter(
-      (t) => !lockedCaptionLayers.includes(t.layer ?? 0),
+      (t) =>
+        t.defaultRole === undefined &&
+        !lockedCaptionLayers.includes(t.layer ?? 0),
     )
-    const lockedTexts = textClips.filter((t) =>
-      lockedCaptionLayers.includes(t.layer ?? 0),
+    const preservedTexts = textClips.filter(
+      (t) =>
+        t.defaultRole !== undefined ||
+        lockedCaptionLayers.includes(t.layer ?? 0),
     )
     const res = trimClipRightLinked(
       videoClips,
@@ -2193,7 +2318,13 @@ function Editor() {
     if (res.clips === videoClips) return
     pushHistory('클립 오른쪽 자르기')
     setVideoClips(res.clips)
-    setTextClips([...res.texts, ...lockedTexts])
+    setTextClips(
+      syncDefaultCaptionTracks(
+        res.clips,
+        [...res.texts, ...preservedTexts],
+        () => nextId('cseg'),
+      ),
+    )
   }, [
     selection,
     playhead,
@@ -2208,6 +2339,22 @@ function Editor() {
     if (selection?.kind === 'text') {
       const target = textClips.find((t) => t.id === selection.id)
       if (!target || lockedCaptionLayers.includes(target.layer ?? 0)) return
+      if (target.defaultRole === 'title') return
+      if (target.captionSegments && target.captionSegments.length > 0) {
+        const splitRes = splitSegmentedCaptionAtTime(
+          target,
+          playhead,
+          videoClips,
+          () => nextId('cseg'),
+        )
+        if (!splitRes) return
+        pushHistory('캡션 구간 분리')
+        setTextClips((prev) =>
+          prev.map((t) => (t.id === target.id ? splitRes.clip : t)),
+        )
+        setActiveCaptionSegIndex(splitRes.newSegmentIndex)
+        return
+      }
       const res = splitTextClipAtTime(textClips, selection.id, playhead, () =>
         nextId('text'),
       )
@@ -2227,9 +2374,10 @@ function Editor() {
     if (!res.rightId) return
     pushHistory('클립 분리')
     setVideoClips(res.clips)
-    // Also split unlocked text clips overlapping playhead
+    // Also split unlocked non-default text clips overlapping playhead
     let nextTexts = textClips
     for (const t of textClips) {
+      if (t.defaultRole !== undefined) continue
       if (lockedCaptionLayers.includes(t.layer ?? 0)) continue
       if (
         playhead > t.timelineStart + 0.1 &&
@@ -2240,7 +2388,9 @@ function Editor() {
         ).texts
       }
     }
-    setTextClips(nextTexts)
+    setTextClips(
+      syncDefaultCaptionTracks(res.clips, nextTexts, () => nextId('cseg')),
+    )
     setSelection({ kind: 'video', id: res.rightId })
   }, [
     selection,
@@ -2257,14 +2407,24 @@ function Editor() {
     if (videoClips.length === 0 || videoTrackLocked) return
     pushHistory('타임라인 공백 제거')
     const unlockedTexts = textClips.filter(
-      (t) => !lockedCaptionLayers.includes(t.layer ?? 0),
+      (t) =>
+        t.defaultRole === undefined &&
+        !lockedCaptionLayers.includes(t.layer ?? 0),
     )
-    const lockedTexts = textClips.filter((t) =>
-      lockedCaptionLayers.includes(t.layer ?? 0),
+    const preservedTexts = textClips.filter(
+      (t) =>
+        t.defaultRole !== undefined ||
+        lockedCaptionLayers.includes(t.layer ?? 0),
     )
     const res = removeGapsLinked(videoClips, unlockedTexts)
     setVideoClips(res.clips)
-    setTextClips([...res.texts, ...lockedTexts])
+    setTextClips(
+      syncDefaultCaptionTracks(
+        res.clips,
+        [...res.texts, ...preservedTexts],
+        () => nextId('cseg'),
+      ),
+    )
   }, [videoClips, textClips, videoTrackLocked, lockedCaptionLayers, pushHistory])
 
   const handleToggleExtract = useCallback(() => {
@@ -2274,10 +2434,14 @@ function Editor() {
       return
     }
     const unlockedTexts = textClips.filter(
-      (t) => !lockedCaptionLayers.includes(t.layer ?? 0),
+      (t) =>
+        t.defaultRole === undefined &&
+        !lockedCaptionLayers.includes(t.layer ?? 0),
     )
-    const lockedTexts = textClips.filter((t) =>
-      lockedCaptionLayers.includes(t.layer ?? 0),
+    const preservedTexts = textClips.filter(
+      (t) =>
+        t.defaultRole !== undefined ||
+        lockedCaptionLayers.includes(t.layer ?? 0),
     )
     const res = extractRangeLinked(
       videoClips,
@@ -2290,7 +2454,13 @@ function Editor() {
     if (res.nextPlayhead === null) return
     pushHistory('구간 들어내기')
     setVideoClips(res.clips)
-    setTextClips([...res.texts, ...lockedTexts])
+    setTextClips(
+      syncDefaultCaptionTracks(
+        res.clips,
+        [...res.texts, ...preservedTexts],
+        () => nextId('cseg'),
+      ),
+    )
     setPlayhead(res.nextPlayhead)
     const nextActive = findActiveVideoClip(res.clips, res.nextPlayhead)
     setSelection(nextActive ? { kind: 'video', id: nextActive.id } : null)
@@ -2358,8 +2528,9 @@ function Editor() {
         newTextIds.push(id)
         const start = Math.max(0, playhead + (t.timelineStart - copied.baseStart))
         const layer = findFreeTextLayer(workingTexts, start, t.duration)
+        const { defaultRole: _stripRole, ...restText } = t
         const cloned: TextClip = {
-          ...t,
+          ...restText,
           id,
           timelineStart: start,
           layer,
@@ -2395,8 +2566,9 @@ function Editor() {
         playhead,
         copied.clip.duration,
       )
+      const { defaultRole: _stripRole, ...restCopiedText } = copied.clip
       const cloned: TextClip = {
-        ...copied.clip,
+        ...restCopiedText,
         id,
         timelineStart: playhead,
         layer,
@@ -2448,6 +2620,7 @@ function Editor() {
       charColors: {},
       fontSize: 64,
       fontWeight: 700,
+      fontFamily: DEFAULT_FONT_ID,
       strokeColor: '#000000',
       strokeWidth: 6.4,
       backgroundColor: '',
@@ -2477,7 +2650,8 @@ function Editor() {
       defaultColor: '#FFFFFF',
       charColors: {},
       fontSize: defaultSize,
-      fontWeight: 800,
+      fontWeight: 700,
+      fontFamily: DEFAULT_FONT_ID,
       strokeColor: '#000000',
       strokeWidth: Number((defaultSize * 0.1).toFixed(1)),
       backgroundColor: '',
@@ -2512,7 +2686,8 @@ function Editor() {
       defaultColor: '#FFFFFF',
       charColors: {},
       fontSize: defaultSize,
-      fontWeight: 800,
+      fontWeight: 700,
+      fontFamily: DEFAULT_FONT_ID,
       strokeColor: '#000000',
       strokeWidth: Number((defaultSize * 0.1).toFixed(1)),
       backgroundColor: '',
@@ -2543,7 +2718,8 @@ function Editor() {
       defaultColor: '#FFFFFF',
       charColors: {},
       fontSize: defaultSize,
-      fontWeight: 800,
+      fontWeight: 700,
+      fontFamily: DEFAULT_FONT_ID,
       strokeColor: '#000000',
       strokeWidth: Number((defaultSize * 0.1).toFixed(1)),
       backgroundColor: '',
@@ -2635,7 +2811,9 @@ function Editor() {
       if (tSet.size > 0) {
         setTextClips((prev) =>
           prev.map((t) =>
-            tSet.has(t.id) && !lockedCaptionLayers.includes(t.layer ?? 0)
+            tSet.has(t.id) &&
+            t.defaultRole === undefined &&
+            !lockedCaptionLayers.includes(t.layer ?? 0)
               ? { ...t, timelineStart: Math.max(0, t.timelineStart + stepDelta) }
               : t,
           ),
@@ -2870,7 +3048,9 @@ function Editor() {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest('[role="listbox"], [data-slot="select-content"]')))
       ) {
         return
       }
@@ -5292,10 +5472,38 @@ function Editor() {
                 const tSet = new Set(multiSelection.textIds)
                 const selectedBatchTexts = textClips.filter((t) => tSet.has(t.id))
                 const batchFontSize = selectedBatchTexts[0]?.fontSize ?? 64
+                const batchFontIds = new Set(
+                  selectedBatchTexts.map((t) => t.fontFamily ?? DEFAULT_FONT_ID),
+                )
+                const isMixedFont = batchFontIds.size > 1
+                const batchFontId = isMixedFont
+                  ? undefined
+                  : (selectedBatchTexts[0]?.fontFamily ?? DEFAULT_FONT_ID)
                 return (
                 <div className="space-y-3 rounded-md border border-violet-800/50 bg-violet-950/20 p-2.5">
                   <div className="text-[11px] font-semibold text-violet-300">
                     선택된 캡션 ({multiSelection.textIds.length}개)
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs text-zinc-300">일괄 폰트</Label>
+                    <FontSelect
+                      value={batchFontId}
+                      mixed={isMixedFont}
+                      onChange={(fontId) => {
+                        pushHistory('다중 캡션 폰트', 'multi-text-fontFamily')
+                        setTextClips((prev) =>
+                          prev.map((t) =>
+                            tSet.has(t.id) ? { ...t, fontFamily: fontId } : t,
+                          ),
+                        )
+                        void ensureTextClipsFontsLoaded(
+                          selectedBatchTexts.map((t) => ({
+                            ...t,
+                            fontFamily: fontId,
+                          })),
+                        ).then(() => drawPreviewRef.current())
+                      }}
+                    />
                   </div>
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-xs text-zinc-300">
@@ -6683,75 +6891,362 @@ function Editor() {
                           : 'text-violet-400'
                   }`}
                 >
-                  {selectedTextClip.isDynamic
-                    ? '전체화면 텍스트 설정'
-                    : selectedTextClip.isTimer
-                      ? '타이머 초시계 설정'
-                      : selectedTextClip.isCounter
-                        ? '카운터 설정'
-                        : '캡션 설정'}
+                  {selectedTextClip.defaultRole === 'title'
+                    ? '타이틀 설정'
+                    : selectedTextClip.defaultRole === 'bottom-caption'
+                      ? '하단 캡션 설정'
+                      : selectedTextClip.defaultRole === 'top-caption'
+                        ? '상단 캡션 설정'
+                        : selectedTextClip.isDynamic
+                          ? '전체화면 텍스트 설정'
+                          : selectedTextClip.isTimer
+                            ? '타이머 초시계 설정'
+                            : selectedTextClip.isCounter
+                              ? '카운터 설정'
+                              : '캡션 설정'}
                 </h3>
                 <div className="flex items-center gap-1">
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    disabled={(selectedTextClip.layer ?? 0) <= 0}
-                    className="h-6 px-1.5 text-[11px] border-zinc-700 text-zinc-300"
-                    onClick={() => {
-                      pushHistory('캡션 레이어 아래로')
-                      setTextClips((prev) =>
-                        prev.map((t) =>
-                          t.id === selectedTextClip.id
-                            ? { ...t, layer: Math.max(0, (t.layer ?? 0) - 1) }
-                            : t,
-                        ),
-                      )
-                    }}
-                    title="아래 레이어로 이동"
-                  >
-                    -
-                  </Button>
+                  {selectedTextClip.defaultRole === undefined && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={(selectedTextClip.layer ?? 0) <= 0}
+                      className="h-6 px-1.5 text-[11px] border-zinc-700 text-zinc-300"
+                      onClick={() => {
+                        pushHistory('캡션 레이어 아래로')
+                        setTextClips((prev) =>
+                          prev.map((t) =>
+                            t.id === selectedTextClip.id
+                              ? { ...t, layer: Math.max(0, (t.layer ?? 0) - 1) }
+                              : t,
+                          ),
+                        )
+                      }}
+                      title="아래 레이어로 이동"
+                    >
+                      -
+                    </Button>
+                  )}
                   <span className="text-[11px] font-mono text-violet-300 px-1">
-                    레이어 {(selectedTextClip.layer ?? 0) + 1}
+                    {getTextLayerLabel(selectedTextClip.layer ?? 0)}
                   </span>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    className="h-6 px-1.5 text-[11px] border-zinc-700 text-zinc-300"
-                    onClick={() => {
-                      pushHistory('캡션 레이어 위로')
-                      setTextClips((prev) =>
-                        prev.map((t) =>
-                          t.id === selectedTextClip.id
-                            ? { ...t, layer: (t.layer ?? 0) + 1 }
-                            : t,
-                        ),
-                      )
-                    }}
-                    title="위 레이어로 이동"
-                  >
-                    +
-                  </Button>
+                  {selectedTextClip.defaultRole === undefined && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      className="h-6 px-1.5 text-[11px] border-zinc-700 text-zinc-300"
+                      onClick={() => {
+                        pushHistory('캡션 레이어 위로')
+                        setTextClips((prev) =>
+                          prev.map((t) =>
+                            t.id === selectedTextClip.id
+                              ? { ...t, layer: (t.layer ?? 0) + 1 }
+                              : t,
+                          ),
+                        )
+                      }}
+                      title="위 레이어로 이동"
+                    >
+                      +
+                    </Button>
+                  )}
                 </div>
               </div>
 
-              <PerCharColorEditor
-                clip={selectedTextClip}
-                onChange={(patch) => {
-                  const keys = Object.keys(patch).sort().join(',')
-                  const label = keys.includes('text')
-                    ? '캡션 내용 수정'
-                    : '캡션 색상 수정'
-                  pushHistory(label, `text-edit:${selectedTextClip.id}:${keys}`)
-                  setTextClips((prev) =>
-                    prev.map((t) =>
-                      t.id === selectedTextClip.id ? { ...t, ...patch } : t,
-                    ),
+              {selectedTextClip.captionSegments &&
+              selectedTextClip.captionSegments.length > 0 ? (
+                (() => {
+                  const segs = selectedTextClip.captionSegments
+                  const safeSegIdx = Math.max(
+                    0,
+                    Math.min(segs.length - 1, activeCaptionSegIndex),
                   )
-                }}
-              />
+                  const activeSeg = segs[safeSegIdx]
+                  const sBounds = getSegmentedCaptionBoundaries(
+                    segs.length,
+                    selectedTextClip.captionBoundaries,
+                  )
+                  const minGap = Math.min(
+                    0.02,
+                    0.05 / Math.max(0.2, selectedTextClip.duration),
+                  )
+                  const clipEnd =
+                    selectedTextClip.timelineStart + selectedTextClip.duration
+                  const canSplitHere =
+                    playhead > selectedTextClip.timelineStart + 0.05 &&
+                    playhead < clipEnd - 0.05 &&
+                    !sBounds.some(
+                      (b) =>
+                        Math.abs(
+                          b -
+                            (playhead - selectedTextClip.timelineStart) /
+                              Math.max(0.1, selectedTextClip.duration),
+                        ) <
+                        0.05 / Math.max(0.1, selectedTextClip.duration),
+                    )
+                  return (
+                    <>
+                      <PerCharColorEditor
+                        key={`${selectedTextClip.id}:${safeSegIdx}`}
+                        clip={{
+                          ...selectedTextClip,
+                          text: activeSeg.text,
+                          charColors: activeSeg.charColors,
+                        }}
+                        onChange={(patch) => {
+                          const keys = Object.keys(patch).sort().join(',')
+                          const label = keys.includes('text')
+                            ? `캡션 구간 ${safeSegIdx + 1} 내용 수정`
+                            : `캡션 구간 ${safeSegIdx + 1} 색상 수정`
+                          pushHistory(
+                            label,
+                            `text-seg-edit:${selectedTextClip.id}:${safeSegIdx}:${keys}`,
+                          )
+                          setTextClips((prev) =>
+                            prev.map((t) => {
+                              if (
+                                t.id !== selectedTextClip.id ||
+                                !t.captionSegments
+                              ) {
+                                return t
+                              }
+                              const nextSegments = t.captionSegments.map(
+                                (seg, i) =>
+                                  i === safeSegIdx
+                                    ? {
+                                        ...seg,
+                                        ...(patch.text !== undefined
+                                          ? { text: patch.text }
+                                          : {}),
+                                        ...(patch.charColors !== undefined
+                                          ? { charColors: patch.charColors }
+                                          : {}),
+                                      }
+                                    : seg,
+                              )
+                              const nextSummaryText =
+                                nextSegments.find((s) => s.text.length > 0)
+                                  ?.text ??
+                                nextSegments[0]?.text ??
+                                ''
+                              return {
+                                ...t,
+                                ...(patch.defaultColor !== undefined
+                                  ? { defaultColor: patch.defaultColor }
+                                  : {}),
+                                text: nextSummaryText,
+                                captionSegments: nextSegments,
+                              }
+                            }),
+                          )
+                        }}
+                      />
+
+                      <div className="space-y-2.5 rounded-md border border-violet-800/50 bg-violet-950/20 p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <Label className="text-[11px] text-violet-200">
+                            캡션 구간 관리 (영상 클립 자동 맞춤)
+                          </Label>
+                          <span className="text-[10px] font-mono text-violet-300">
+                            {safeSegIdx + 1} / {segs.length}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={!canSplitHere}
+                            className="h-7 px-1.5 text-[11px] border-violet-600/60 bg-violet-950/40 hover:bg-violet-900/50 text-violet-200 disabled:opacity-45"
+                            onClick={() => {
+                              const splitRes = splitSegmentedCaptionAtTime(
+                                selectedTextClip,
+                                playhead,
+                                videoClips,
+                                () => nextId('cseg'),
+                              )
+                              if (!splitRes) return
+                              pushHistory('캡션 구간 분리')
+                              setTextClips((prev) =>
+                                prev.map((t) =>
+                                  t.id === selectedTextClip.id
+                                    ? splitRes.clip
+                                    : t,
+                                ),
+                              )
+                              setActiveCaptionSegIndex(splitRes.newSegmentIndex)
+                            }}
+                            title="현재 플레이헤드 위치에서 구간을 분리합니다 (단축키: S)"
+                          >
+                            <Scissors className="w-3 h-3 mr-1" />
+                            현재 위치 Split
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={videoClips.length === 0}
+                            className="h-7 px-1.5 text-[11px] border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                            onClick={() => {
+                              pushHistory('영상 클립 경계에 맞추기')
+                              const titleEnd =
+                                getTitleTransitionEndTime(textClips)
+                              const realigned = realignSegmentedCaptionToVideos(
+                                selectedTextClip,
+                                videoClips,
+                                titleEnd,
+                                () => nextId('cseg'),
+                              )
+                              setTextClips((prev) =>
+                                prev.map((t) =>
+                                  t.id === selectedTextClip.id ? realigned : t,
+                                ),
+                              )
+                              setActiveCaptionSegIndex(0)
+                            }}
+                            title="수동 분할/드래그를 초기화하고 아래 영상 클립 경계에 정확히 맞춥니다"
+                          >
+                            영상 클립에 맞추기
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={segs.length <= 1}
+                            className="h-7 px-1.5 text-[11px] border-zinc-700 text-zinc-200 hover:bg-zinc-800 disabled:opacity-45"
+                            onClick={() => {
+                              const merged = mergeSegmentedCaptionSegment(
+                                selectedTextClip,
+                                safeSegIdx,
+                              )
+                              if (!merged) return
+                              pushHistory('캡션 구간 합치기')
+                              setTextClips((prev) =>
+                                prev.map((t) =>
+                                  t.id === selectedTextClip.id
+                                    ? merged.clip
+                                    : t,
+                                ),
+                              )
+                              setActiveCaptionSegIndex(merged.nextSegmentIndex)
+                            }}
+                            title="선택된 구간을 인접 구간과 합칩니다"
+                          >
+                            현재 구간 합치기
+                          </Button>
+                        </div>
+
+                        <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
+                          {segs.map((seg, idx) => {
+                            const sB = idx === 0 ? 0 : sBounds[idx - 1]
+                            const eB = idx === segs.length - 1 ? 1 : sBounds[idx]
+                            const segStartTime =
+                              selectedTextClip.timelineStart +
+                              sB * selectedTextClip.duration
+                            const segDurSec =
+                              (eB - sB) * selectedTextClip.duration
+                            const sliderMin =
+                              (idx === 0 ? 0 : sBounds[idx - 1]) + minGap
+                            const sliderMax =
+                              (idx === sBounds.length - 1
+                                ? 1
+                                : sBounds[idx + 1]) - minGap
+                            const isActive = idx === safeSegIdx
+
+                            return (
+                              <div
+                                key={seg.id}
+                                className={`space-y-1 rounded px-2 py-1 border transition-colors ${
+                                  isActive
+                                    ? 'bg-violet-950/50 border-violet-500/70'
+                                    : 'bg-zinc-900/70 border-zinc-800/80'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="inline-flex min-w-6 items-center justify-center rounded bg-violet-500/20 px-1 py-0.5 font-mono text-[10px] font-semibold text-violet-300 shrink-0">
+                                      #{idx + 1}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setIsPlaying(false)
+                                        setPlayhead(segStartTime)
+                                        setActiveCaptionSegIndex(idx)
+                                      }}
+                                      className="font-mono text-[10px] text-zinc-400 hover:text-violet-300 underline shrink-0"
+                                      title="이 구간 시작 시점으로 이동"
+                                    >
+                                      {formatTimecode(segStartTime, DEFAULT_FPS)}
+                                    </button>
+                                    <span className="truncate text-[11px] text-zinc-200">
+                                      {seg.text || '(빈 구간)'}
+                                    </span>
+                                  </div>
+                                  <span className="font-mono text-[10px] text-zinc-300 shrink-0">
+                                    {segDurSec.toFixed(2)}s
+                                  </span>
+                                </div>
+                                {idx < sBounds.length && (
+                                  <Slider
+                                    min={sliderMin}
+                                    max={Math.max(sliderMin + 0.001, sliderMax)}
+                                    step={0.002}
+                                    value={[sBounds[idx]]}
+                                    onValueChange={(raw) => {
+                                      const v = Array.isArray(raw) ? raw[0] : raw
+                                      pushHistory(
+                                        '캡션 구간 조절',
+                                        `caption-bound:${selectedTextClip.id}:${idx}`,
+                                      )
+                                      const nextClip =
+                                        moveSegmentedCaptionBoundary(
+                                          selectedTextClip,
+                                          idx,
+                                          v,
+                                          videoClips,
+                                        )
+                                      setTextClips((prev) =>
+                                        prev.map((t) =>
+                                          t.id === selectedTextClip.id
+                                            ? nextClip
+                                            : t,
+                                        ),
+                                      )
+                                    }}
+                                    className="**:data-[slot=slider-track]:h-1 **:data-[slot=slider-track]:bg-zinc-700 **:data-[slot=slider-range]:bg-violet-500"
+                                  />
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                        <p className="text-[10px] leading-relaxed text-zinc-400">
+                          아래 영상 클립 추가·분리·트림 시 구간이 자동으로 동기화됩니다. 타임라인 세로 경계선을 드래그하거나 Split 버튼으로 수동 조정할 수 있습니다.
+                        </p>
+                      </div>
+                    </>
+                  )
+                })()
+              ) : (
+                <PerCharColorEditor
+                  clip={selectedTextClip}
+                  onChange={(patch) => {
+                    const keys = Object.keys(patch).sort().join(',')
+                    const label = keys.includes('text')
+                      ? '캡션 내용 수정'
+                      : '캡션 색상 수정'
+                    pushHistory(label, `text-edit:${selectedTextClip.id}:${keys}`)
+                    setTextClips((prev) =>
+                      prev.map((t) =>
+                        t.id === selectedTextClip.id ? { ...t, ...patch } : t,
+                      ),
+                    )
+                  }}
+                />
+              )}
               {selectedTextClip.isTimer && (
                 <div className="space-y-2.5 rounded-md border border-emerald-800/50 bg-emerald-950/20 p-2.5">
                   <div className="flex items-center justify-between gap-2">
@@ -7198,63 +7693,106 @@ function Editor() {
                   )
                 })()}
 
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-zinc-400">
-                    시작 시간 (초)
-                  </Label>
-                  <Input
-                    type="number"
-                    step={0.1}
-                    min={0}
-                    value={Number(selectedTextClip.timelineStart.toFixed(2))}
-                    onChange={(e) => {
-                      pushHistory('캡션 시작 시간', `text-start:${selectedTextClip.id}`)
-                      setTextClips((prev) =>
-                        prev.map((t) =>
-                          t.id === selectedTextClip.id
-                            ? {
-                                ...t,
-                                timelineStart: Math.max(
-                                  0,
-                                  Number(e.target.value) || 0,
-                                ),
-                              }
-                            : t,
-                        ),
-                      )
-                    }}
-                    className="h-8 bg-zinc-900 border-zinc-700 text-xs"
-                  />
+              {selectedTextClip.defaultRole ? (
+                <div className="rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-2 space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-zinc-400">타이밍 자동 맞춤</span>
+                    <span className="font-mono text-zinc-200">
+                      {selectedTextClip.timelineStart.toFixed(2)}s ~{' '}
+                      {(
+                        selectedTextClip.timelineStart +
+                        selectedTextClip.duration
+                      ).toFixed(2)}
+                      s ({selectedTextClip.duration.toFixed(2)}s)
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-zinc-500">
+                    {selectedTextClip.defaultRole === 'title'
+                      ? '0.00s ~ 전체 영상 끝 자동 맞춤'
+                      : '타이틀 트랜지션 종료 ~ 전체 영상 끝 자동 맞춤'}
+                  </p>
                 </div>
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-zinc-400">
-                    지속 시간 (초)
-                  </Label>
-                  <Input
-                    type="number"
-                    step={0.1}
-                    min={0.2}
-                    value={Number(selectedTextClip.duration.toFixed(2))}
-                    onChange={(e) => {
-                      pushHistory('캡션 지속 시간', `text-dur:${selectedTextClip.id}`)
-                      setTextClips((prev) =>
-                        prev.map((t) =>
-                          t.id === selectedTextClip.id
-                            ? {
-                                ...t,
-                                duration: Math.max(
-                                  0.2,
-                                  Number(e.target.value) || 0.2,
-                                ),
-                              }
-                            : t,
-                        ),
-                      )
-                    }}
-                    className="h-8 bg-zinc-900 border-zinc-700 text-xs"
-                  />
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-zinc-400">
+                      시작 시간 (초)
+                    </Label>
+                    <Input
+                      type="number"
+                      step={0.1}
+                      min={0}
+                      value={Number(selectedTextClip.timelineStart.toFixed(2))}
+                      onChange={(e) => {
+                        pushHistory('캡션 시작 시간', `text-start:${selectedTextClip.id}`)
+                        setTextClips((prev) =>
+                          prev.map((t) =>
+                            t.id === selectedTextClip.id
+                              ? {
+                                  ...t,
+                                  timelineStart: Math.max(
+                                    0,
+                                    Number(e.target.value) || 0,
+                                  ),
+                                }
+                              : t,
+                          ),
+                        )
+                      }}
+                      className="h-8 bg-zinc-900 border-zinc-700 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-zinc-400">
+                      지속 시간 (초)
+                    </Label>
+                    <Input
+                      type="number"
+                      step={0.1}
+                      min={0.2}
+                      value={Number(selectedTextClip.duration.toFixed(2))}
+                      onChange={(e) => {
+                        pushHistory('캡션 지속 시간', `text-dur:${selectedTextClip.id}`)
+                        setTextClips((prev) =>
+                          prev.map((t) =>
+                            t.id === selectedTextClip.id
+                              ? {
+                                  ...t,
+                                  duration: Math.max(
+                                    0.2,
+                                    Number(e.target.value) || 0.2,
+                                  ),
+                                }
+                              : t,
+                          ),
+                        )
+                      }}
+                      className="h-8 bg-zinc-900 border-zinc-700 text-xs"
+                    />
+                  </div>
                 </div>
+              )}
+
+              <div className="space-y-1">
+                <Label className="text-xs text-zinc-300">폰트</Label>
+                <FontSelect
+                  value={selectedTextClip.fontFamily ?? DEFAULT_FONT_ID}
+                  onChange={(fontId) => {
+                    pushHistory('캡션 폰트', `text-font:${selectedTextClip.id}`)
+                    setTextClips((prev) =>
+                      prev.map((t) =>
+                        t.id === selectedTextClip.id
+                          ? { ...t, fontFamily: fontId }
+                          : t,
+                      ),
+                    )
+                    void ensureFontLoaded(
+                      fontId,
+                      selectedTextClip.fontWeight,
+                      selectedTextClip.text,
+                    ).then(() => drawPreviewRef.current())
+                  }}
+                />
               </div>
 
               <div className="space-y-1">
@@ -8335,6 +8873,34 @@ function Editor() {
           setTextClips((prev) =>
             prev.map((t) =>
               t.id === id ? { ...t, counterBoundaries: nextBoundaries } : t,
+            ),
+          )
+        }
+        activeCaptionSegment={
+          selectedTextId
+            ? { clipId: selectedTextId, segmentIndex: activeCaptionSegIndex }
+            : null
+        }
+        onSelectCaptionSegment={(clipId, segmentIndex, seekToSec) => {
+          setMultiSelection({ videoIds: [], textIds: [] })
+          setSelection({ kind: 'text', id: clipId })
+          setActiveCaptionSegIndex(segmentIndex)
+          if (seekToSec !== undefined) {
+            setIsPlaying(false)
+            setPlayhead(seekToSec)
+          }
+        }}
+        onUpdateCaptionBoundary={(clipId, boundaryIndex, nextNorm) =>
+          setTextClips((prev) =>
+            prev.map((t) =>
+              t.id === clipId
+                ? moveSegmentedCaptionBoundary(
+                    t,
+                    boundaryIndex,
+                    nextNorm,
+                    videoClips,
+                  )
+                : t,
             ),
           )
         }

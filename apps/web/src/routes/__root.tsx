@@ -1,5 +1,9 @@
 import { HeadContent, Scripts, createRootRoute } from '@tanstack/react-router'
 import { TooltipProvider } from '../components/ui/tooltip'
+import {
+  EDITOR_GOOGLE_FONTS_URL,
+  EDITOR_PRETENDARD_CSS_URL,
+} from '../editor/fonts'
 
 import appCss from '../styles.css?url'
 
@@ -33,8 +37,21 @@ export const Route = createRootRoute({
         crossOrigin: 'anonymous',
       },
       {
+        rel: 'preconnect',
+        href: 'https://cdn.jsdelivr.net',
+        crossOrigin: 'anonymous',
+      },
+      {
         rel: 'stylesheet',
         href: 'https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400..900&display=swap',
+      },
+      {
+        rel: 'stylesheet',
+        href: EDITOR_GOOGLE_FONTS_URL,
+      },
+      {
+        rel: 'stylesheet',
+        href: EDITOR_PRETENDARD_CSS_URL,
       },
       {
         rel: 'stylesheet',

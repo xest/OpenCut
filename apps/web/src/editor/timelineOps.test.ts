@@ -17,12 +17,21 @@ import {
   getCounterBoundaries,
   getCounterStepValues,
   getNearestZoomIndex,
+  getSegmentedCaptionBoundaries,
+  getTextLayerLabel,
+  getTitleTransitionEndTime,
+  mergeSegmentedCaptionSegment,
   moveCounterBoundary,
+  moveSegmentedCaptionBoundary,
+  realignSegmentedCaptionToVideos,
   removeGaps,
+  resolveCaptionSegmentAtTime,
   resolveCounterStateAtTime,
   setCounterBoundaryAndRedistributeRest,
   splitClipAtTime,
+  splitSegmentedCaptionAtTime,
   stepTimelineZoom,
+  syncDefaultCaptionTracks,
   trimClipLeft,
   trimClipRight,
 } from './timelineOps'
@@ -767,5 +776,329 @@ describe('computeProjectSignature', () => {
       musicClip: null,
     })
     expect(sigRatioChanged).not.toBe(sig1)
+  })
+
+  it('returns correct default text layer labels', () => {
+    expect(getTextLayerLabel(0)).toBe('타이틀')
+    expect(getTextLayerLabel(1)).toBe('하단 캡션')
+    expect(getTextLayerLabel(2)).toBe('상단 캡션')
+    expect(getTextLayerLabel(3)).toBe('캡션 4')
+  })
+
+  it('computes title transition end time accurately', () => {
+    expect(getTitleTransitionEndTime([])).toBeNull()
+    const baseText = (overrides: Partial<TextClip>): TextClip => ({
+      id: 't1',
+      text: 'Title',
+      defaultColor: '#FFFFFF',
+      charColors: {},
+      fontSize: 50,
+      fontWeight: 700,
+      strokeColor: '#000000',
+      strokeWidth: 5,
+      backgroundColor: '',
+      timelineStart: 0,
+      duration: 10,
+      layer: 0,
+      x: 0.5,
+      y: 0.5,
+      align: 'left',
+      ...overrides,
+    })
+    expect(
+      getTitleTransitionEndTime([
+        baseText({ defaultRole: 'title', transition: 'shrink', transitionDuration: 2.5 }),
+      ]),
+    ).toBeCloseTo(2.5)
+    expect(
+      getTitleTransitionEndTime([
+        baseText({ defaultRole: 'title', transition: 'none', transitionDuration: 3 }),
+      ]),
+    ).toBeCloseTo(0)
+  })
+
+  it('syncs default caption tracks to full video length, title transition end, and video clip cuts with idempotency', () => {
+    let seq = 0
+    const nextSegId = () => `seg-${++seq}`
+    const makeDefaultTexts = (): TextClip[] => [
+      {
+        id: 'title',
+        text: '전체화면 텍스트',
+        defaultColor: '#FFFFFF',
+        charColors: {},
+        fontSize: 50,
+        fontWeight: 700,
+        strokeColor: '#000000',
+        strokeWidth: 5,
+        backgroundColor: '',
+        timelineStart: 0,
+        duration: 10,
+        layer: 0,
+        x: 0.5,
+        y: 0.5,
+        align: 'left',
+        defaultRole: 'title',
+        isDynamic: true,
+        transition: 'shrink',
+        transitionDuration: 2,
+      },
+      {
+        id: 'bottom',
+        text: '하단 캡션',
+        defaultColor: '#FFFFFF',
+        charColors: {},
+        fontSize: 64,
+        fontWeight: 700,
+        strokeColor: '#000000',
+        strokeWidth: 6.4,
+        backgroundColor: '',
+        timelineStart: 2,
+        duration: 8,
+        layer: 1,
+        x: 0.5,
+        y: 0.86,
+        align: 'center',
+        defaultRole: 'bottom-caption',
+        syncSegmentsToVideoClips: true,
+        captionSegments: [{ id: 'b0', text: '첫 문장', charColors: { 0: '#FACC15' } }],
+        captionBoundaries: [],
+      },
+      {
+        id: 'top',
+        text: '상단 캡션',
+        defaultColor: '#FFFFFF',
+        charColors: {},
+        fontSize: 64,
+        fontWeight: 700,
+        strokeColor: '#000000',
+        strokeWidth: 6.4,
+        backgroundColor: '',
+        timelineStart: 2,
+        duration: 8,
+        layer: 2,
+        x: 0.92,
+        y: 0.13,
+        align: 'right',
+        defaultRole: 'top-caption',
+        syncSegmentsToVideoClips: true,
+        captionSegments: [{ id: 'u0', text: '상단 텍스트', charColors: {} }],
+        captionBoundaries: [],
+      },
+    ]
+
+    const videos = [
+      makeClip({ id: 'v1', timelineStart: 0, duration: 6 }),
+      makeClip({ id: 'v2', timelineStart: 6, duration: 8 }),
+      makeClip({ id: 'v3', timelineStart: 14, duration: 6 }),
+    ]
+
+    const synced1 = syncDefaultCaptionTracks(videos, makeDefaultTexts(), nextSegId)
+    expect(synced1[0].timelineStart).toBeCloseTo(0)
+    expect(synced1[0].duration).toBeCloseTo(20)
+    expect(synced1[1].timelineStart).toBeCloseTo(2)
+    expect(synced1[1].duration).toBeCloseTo(18)
+    expect(synced1[1].captionSegments?.map((s) => s.linkedVideoClipId)).toEqual([
+      'v1',
+      'v2',
+      'v3',
+    ])
+    expect(synced1[1].captionSegments?.[0].text).toBe('첫 문장')
+    expect(synced1[1].captionSegments?.[0].charColors).toEqual({ 0: '#FACC15' })
+    expect(synced1[1].captionBoundaries?.map((b) => 2 + b * 18)).toEqual([6, 14])
+
+    // Strict idempotency
+    const synced2 = syncDefaultCaptionTracks(videos, synced1, nextSegId)
+    expect(synced2).toBe(synced1)
+
+    // Edit text per video clip, then change title transition duration -> preserves texts & cuts
+    const editedBottom: TextClip = {
+      ...synced1[1],
+      captionSegments: synced1[1].captionSegments!.map((s, idx) => ({
+        ...s,
+        text: `캡션 ${idx + 1}`,
+      })),
+    }
+    const changedTitle: TextClip = {
+      ...synced1[0],
+      transitionDuration: 3,
+    }
+    const resynced = syncDefaultCaptionTracks(
+      videos,
+      [changedTitle, editedBottom, synced1[2]],
+      nextSegId,
+    )
+    expect(resynced[1].timelineStart).toBeCloseTo(3)
+    expect(resynced[1].duration).toBeCloseTo(17)
+    expect(resynced[1].captionSegments?.map((s) => s.text)).toEqual([
+      '캡션 1',
+      '캡션 2',
+      '캡션 3',
+    ])
+    expect(resynced[1].captionBoundaries?.map((b) => 3 + b * 17)).toEqual([6, 14])
+
+    // Splitting a video clip copies overlapping segment text into the new half
+    const splitV2 = splitClipAtTime(videos, 'v2', 10, () => 'v2b').clips
+    const afterVideoSplit = syncDefaultCaptionTracks(splitV2, resynced, nextSegId)
+    expect(afterVideoSplit[1].captionSegments?.map((s) => s.linkedVideoClipId)).toEqual([
+      'v1',
+      'v2',
+      'v2b',
+      'v3',
+    ])
+    expect(afterVideoSplit[1].captionSegments?.map((s) => s.text)).toEqual([
+      '캡션 1',
+      '캡션 2',
+      '캡션 2',
+      '캡션 3',
+    ])
+    expect(afterVideoSplit[1].captionBoundaries?.map((b) => 3 + b * 17)).toEqual([
+      6, 10, 14,
+    ])
+  })
+
+  it('leaves legacy projects without defaultRole untouched by syncDefaultCaptionTracks', () => {
+    const legacy: TextClip[] = [
+      {
+        id: 'legacy-1',
+        text: '일반 캡션',
+        defaultColor: '#FFFFFF',
+        charColors: {},
+        fontSize: 64,
+        fontWeight: 700,
+        strokeColor: '#000000',
+        strokeWidth: 6.4,
+        backgroundColor: '',
+        timelineStart: 1,
+        duration: 5,
+        layer: 0,
+        x: 0.5,
+        y: 0.86,
+        align: 'center',
+      },
+    ]
+    const videos = [makeClip({ id: 'v1', timelineStart: 0, duration: 20 })]
+    expect(syncDefaultCaptionTracks(videos, legacy, () => 'x')).toBe(legacy)
+  })
+
+  it('supports manual split, boundary drag with snap-back, merge, realign, and preservation during sync', () => {
+    let seq = 0
+    const nextSegId = () => `ms-${++seq}`
+    const videos = [
+      makeClip({ id: 'v1', timelineStart: 0, duration: 6 }),
+      makeClip({ id: 'v2', timelineStart: 6, duration: 6 }),
+    ]
+    const title: TextClip = {
+      id: 'title',
+      text: 'Title',
+      defaultColor: '#FFFFFF',
+      charColors: {},
+      fontSize: 50,
+      fontWeight: 700,
+      strokeColor: '#000000',
+      strokeWidth: 5,
+      backgroundColor: '',
+      timelineStart: 0,
+      duration: 12,
+      layer: 0,
+      x: 0.5,
+      y: 0.5,
+      align: 'left',
+      defaultRole: 'title',
+      transition: 'shrink',
+      transitionDuration: 2,
+    }
+    const bottom: TextClip = {
+      id: 'bottom',
+      text: '하단',
+      defaultColor: '#FFFFFF',
+      charColors: {},
+      fontSize: 64,
+      fontWeight: 700,
+      strokeColor: '#000000',
+      strokeWidth: 6.4,
+      backgroundColor: '',
+      timelineStart: 2,
+      duration: 10,
+      layer: 1,
+      x: 0.5,
+      y: 0.86,
+      align: 'center',
+      defaultRole: 'bottom-caption',
+      syncSegmentsToVideoClips: true,
+      captionSegments: [{ id: 's0', text: '시작', charColors: {} }],
+      captionBoundaries: [],
+    }
+
+    const synced = syncDefaultCaptionTracks(videos, [title, bottom], nextSegId)
+    expect(synced[1].captionBoundaries?.map((b) => 2 + b * 10)).toEqual([6])
+
+    // Manual split at 9s inside v2 (6..12) -> offset 3s from v2 start
+    const splitRes = splitSegmentedCaptionAtTime(synced[1], 9, videos, nextSegId)
+    expect(splitRes).not.toBeNull()
+    expect(splitRes!.newSegmentIndex).toBe(2)
+    expect(splitRes!.clip.captionSegments).toHaveLength(3)
+    expect(splitRes!.clip.captionSegments?.[1].manualRightBoundary).toBe(true)
+    expect(
+      splitRes!.clip.captionSegments?.[1].manualRightOffsetFromVideoStart,
+    ).toBeCloseTo(3)
+
+    // Syncing again preserves the manual split!
+    const preserved = syncDefaultCaptionTracks(
+      videos,
+      [synced[0], splitRes!.clip],
+      nextSegId,
+    )
+    expect(preserved[1].captionSegments).toHaveLength(3)
+    expect(
+      preserved[1].captionBoundaries?.map((b) => Number((2 + b * 10).toFixed(2))),
+    ).toEqual([6, 9])
+
+    // Resolving active segment at playhead
+    const segAt95 = resolveCaptionSegmentAtTime(preserved[1], 9.5)
+    expect(segAt95?.segmentIndex).toBe(2)
+    expect(getSegmentedCaptionBoundaries(3, preserved[1].captionBoundaries)).toHaveLength(2)
+
+    // Trimming v1 shorter ripples v2 start to 4 -> manual split follows v2 offset (+3 = 7s)
+    const rippledVideos = [
+      makeClip({ id: 'v1', timelineStart: 0, duration: 4 }),
+      makeClip({ id: 'v2', timelineStart: 4, duration: 6 }),
+    ]
+    const rippled = syncDefaultCaptionTracks(rippledVideos, preserved, nextSegId)
+    expect(
+      rippled[1].captionBoundaries?.map((b) => Number((2 + b * 8).toFixed(2))),
+    ).toEqual([4, 7])
+
+    // Dragging boundary 0 away from video boundary marks it manual; snapping back clears manual flag
+    const draggedAway = moveSegmentedCaptionBoundary(
+      rippled[1],
+      0,
+      (5 - 2) / 8,
+      rippledVideos,
+    )
+    expect(draggedAway.captionSegments?.[0].manualRightBoundary).toBe(true)
+    const snappedBack = moveSegmentedCaptionBoundary(
+      draggedAway,
+      0,
+      (4 - 2) / 8,
+      rippledVideos,
+    )
+    expect(snappedBack.captionSegments?.[0].manualRightBoundary).toBe(false)
+
+    // Merging removes the active segment boundary
+    const merged = mergeSegmentedCaptionSegment(snappedBack, 2)
+    expect(merged?.clip.captionSegments).toHaveLength(2)
+    expect(merged?.nextSegmentIndex).toBe(1)
+
+    // Realigning resets manual cuts back to video boundaries
+    const realigned = realignSegmentedCaptionToVideos(
+      draggedAway,
+      rippledVideos,
+      2,
+      nextSegId,
+    )
+    expect(realigned.captionSegments).toHaveLength(2)
+    expect(realigned.captionBoundaries?.map((b) => Number((2 + b * 8).toFixed(2)))).toEqual([
+      4,
+    ])
   })
 })

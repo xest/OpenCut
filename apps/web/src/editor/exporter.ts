@@ -1,5 +1,6 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
 import { createMusicRemovalChain } from './audioDsp'
+import { ensureTextClipsFontsLoaded } from './fonts'
 import { renderFrame } from './render'
 import {
   findActiveTextClips,
@@ -478,6 +479,12 @@ export async function exportFhdMp4Dual(
     : null
 
   if (signal?.aborted) throw new DOMException('Export aborted', 'AbortError')
+
+  if (textClips.length > 0) {
+    onProgress?.(0.06, '텍스트 폰트 준비 중...')
+    await ensureTextClipsFontsLoaded(textClips)
+    if (signal?.aborted) throw new DOMException('Export aborted', 'AbortError')
+  }
 
   const canEncodeAudio = typeof AudioEncoder !== 'undefined'
   const hasPrimaryAudio = mixedAudioPrimary !== null && canEncodeAudio
