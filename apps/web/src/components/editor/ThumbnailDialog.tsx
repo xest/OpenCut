@@ -17,6 +17,7 @@ import { saveBlobWithPicker, saveFileInDirectory } from '#/editor/projectStorage
 import {
   renderThumbnailFrame,
   sampleVideoFrameColorHex,
+  type VideoTransitionRenderInput,
 } from '#/editor/render'
 import {
   CANVAS_PRESETS,
@@ -47,6 +48,7 @@ interface ThumbnailDialogProps {
   videoElement: HTMLVideoElement | null
   videoClip: VideoClip | null
   activeTexts: TextClip[]
+  videoTransition?: VideoTransitionRenderInput | null
   workspaceDirHandle?: FileSystemDirectoryHandle | null
   projectFileHandle?: FileSystemFileHandle | null
   projectBaseName?: string
@@ -62,6 +64,7 @@ export function ThumbnailDialog({
   videoElement,
   videoClip,
   activeTexts,
+  videoTransition = null,
   workspaceDirHandle = null,
   projectFileHandle = null,
   projectBaseName = 'kremble',
@@ -186,6 +189,7 @@ export function ThumbnailDialog({
       videoClip,
       activeTexts,
       currentTime: playhead,
+      videoTransition,
       options: isPickingSpotColor
         ? {
             ...options,
@@ -302,6 +306,7 @@ export function ThumbnailDialog({
       videoClip,
       activeTexts,
       currentTime: playhead,
+      videoTransition,
       options,
       showSafeZone: false,
     })

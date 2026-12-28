@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  ArrowLeftRight,
   ArrowLeftToLine,
   ArrowRightToLine,
   Hash,
@@ -26,6 +27,7 @@ import {
   TIMELINE_ZOOM_LEVELS,
   clampTimelineZoom,
   findActiveVideoClip,
+  findVideoTransitionSeams,
   formatTimecode,
   getCounterBoundaries,
   getCounterStepValues,
@@ -83,6 +85,7 @@ interface TimelineProps {
     boundaryIndex: number,
     nextNorm: number,
   ) => void
+  onSelectVideoTransitionSeam?: (nextClipId: string, cutTime: number) => void
   onDeleteSelected: () => void
   onBeginDrag?: (label?: string) => void
   onMoveVideoClip: (id: string, nextStart: number) => void
@@ -145,6 +148,7 @@ export function Timeline({
   activeCaptionSegment = null,
   onSelectCaptionSegment,
   onUpdateCaptionBoundary,
+  onSelectVideoTransitionSeam,
   onDeleteSelected,
   onBeginDrag,
   onMoveVideoClip,
@@ -1764,6 +1768,50 @@ export function Timeline({
                       title="오른쪽 경계 드래그로 길이 조절"
                     />
                   </div>
+                )
+              })}
+              {findVideoTransitionSeams(videoClips).map((seam) => {
+                const isActive = seam.transition !== 'none'
+                const labelMap: Record<string, string> = {
+                  none: '없음',
+                  dissolve: '디졸브',
+                  fade: '페이드',
+                  'slide-left': '밀어내기 ←',
+                  'slide-right': '밀어내기 →',
+                  'wipe-left': '와이프 ←',
+                  'wipe-right': '와이프 →',
+                  zoom: '줌',
+                }
+                const label = labelMap[seam.transition] ?? seam.transition
+                return (
+                  <button
+                    key={`vseam-${seam.prevClip.id}-${seam.nextClip.id}`}
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      if (videoTrackLocked) return
+                      onSelectVideoTransitionSeam?.(
+                        seam.nextClip.id,
+                        seam.cutTime,
+                      )
+                    }}
+                    style={{ left: `${seam.cutTime * pxPerSec}px` }}
+                    className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 z-20 w-5 h-5 rounded-md border flex items-center justify-center transition-all ${
+                      videoTrackLocked ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+                    } ${
+                      isActive
+                        ? 'bg-sky-500 border-sky-200 text-white shadow-sm hover:bg-sky-400'
+                        : 'bg-zinc-900/90 border-zinc-600/80 text-zinc-400 hover:text-sky-300 hover:border-sky-400 hover:bg-zinc-800'
+                    }`}
+                    title={
+                      isActive
+                        ? `${label} (${seam.duration.toFixed(2)}s) · 클릭하여 전환 효과 편집`
+                        : '클립 전환 효과 추가'
+                    }
+                  >
+                    <ArrowLeftRight className="w-3 h-3" />
+                  </button>
                 )
               })}
             </div>

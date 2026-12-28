@@ -74,6 +74,18 @@ export const DEFAULT_OUT_OF_FOCUS: VideoOutOfFocus = {
 
 export type VideoRotation = 0 | 90 | 180 | 270
 
+export type VideoTransitionType =
+  | 'none'
+  | 'dissolve'
+  | 'fade'
+  | 'slide-left'
+  | 'slide-right'
+  | 'wipe-left'
+  | 'wipe-right'
+  | 'zoom'
+
+export const DEFAULT_VIDEO_TRANSITION_DURATION = 0.4
+
 export interface VideoClip {
   id: string
   assetId: string
@@ -90,6 +102,8 @@ export interface VideoClip {
   flipHorizontal?: boolean // screen-space horizontal flip (default false)
   volume: number // 0 to 1
   muted: boolean
+  transitionIn?: VideoTransitionType
+  transitionInDuration?: number
   masks?: VideoMaskRegion[]
   outOfFocus?: VideoOutOfFocus
   removeMusic?: boolean

@@ -15,6 +15,7 @@ import {
   type VideoClip,
   type VideoOutOfFocus,
   type VideoRotation,
+  type VideoTransitionType,
 } from './types'
 
 export type VideoDrawableSource =
@@ -22,6 +23,12 @@ export type VideoDrawableSource =
   | HTMLCanvasElement
   | ImageBitmap
   | VideoFrame
+
+export interface VideoTransitionRenderInput {
+  type: Exclude<VideoTransitionType, 'none'>
+  progress: number
+  outgoingFrame?: VideoDrawableSource | null
+}
 
 export interface RenderFrameParams {
   ctx: CanvasRenderingContext2D
@@ -34,6 +41,7 @@ export interface RenderFrameParams {
   cleanPlates?: Map<string, HTMLCanvasElement>
   currentTime?: number
   showSafeZone?: boolean
+  videoTransition?: VideoTransitionRenderInput | null
 }
 
 export function getSafeZoneRect(
@@ -1808,6 +1816,195 @@ export function drawSafeZoneGuide(
   ctx.restore()
 }
 
+let incomingTransitionScratchCanvas: HTMLCanvasElement | null = null
+
+function getIncomingTransitionScratch(
+  width: number,
+  height: number,
+): HTMLCanvasElement {
+  if (!incomingTransitionScratchCanvas) {
+    incomingTransitionScratchCanvas = document.createElement('canvas')
+  }
+  if (
+    incomingTransitionScratchCanvas.width !== width ||
+    incomingTransitionScratchCanvas.height !== height
+  ) {
+    incomingTransitionScratchCanvas.width = width
+    incomingTransitionScratchCanvas.height = height
+  }
+  return incomingTransitionScratchCanvas
+}
+
+export function computeFadeTransitionBlackAlpha(progress: number): number {
+  const p = Math.max(0, Math.min(1, progress))
+  const ease = (t: number) => t * t * (3 - 2 * t)
+  if (p < 0.5) {
+    return ease(p * 2)
+  }
+  return 1 - ease((p - 0.5) * 2)
+}
+
+export function drawVideoTransitionComposite(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  outgoingFrame: VideoDrawableSource | null,
+  incomingFrame: VideoDrawableSource,
+  type: Exclude<VideoTransitionType, 'none'>,
+  progress: number,
+) {
+  const p = Math.max(0, Math.min(1, progress))
+  const e = p * p * (3 - 2 * p)
+
+  ctx.save()
+  ctx.globalAlpha = 1
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.filter = 'none'
+  ctx.fillStyle = '#000000'
+  ctx.fillRect(0, 0, width, height)
+
+  switch (type) {
+    case 'dissolve': {
+      if (outgoingFrame) {
+        ctx.drawImage(outgoingFrame, 0, 0, width, height)
+      }
+      ctx.globalAlpha = e
+      ctx.drawImage(incomingFrame, 0, 0, width, height)
+      break
+    }
+    case 'slide-left': {
+      if (outgoingFrame) {
+        ctx.drawImage(outgoingFrame, -e * width, 0, width, height)
+      }
+      ctx.drawImage(incomingFrame, (1 - e) * width, 0, width, height)
+      break
+    }
+    case 'slide-right': {
+      if (outgoingFrame) {
+        ctx.drawImage(outgoingFrame, e * width, 0, width, height)
+      }
+      ctx.drawImage(incomingFrame, -(1 - e) * width, 0, width, height)
+      break
+    }
+    case 'wipe-left': {
+      if (outgoingFrame) {
+        ctx.drawImage(outgoingFrame, 0, 0, width, height)
+      }
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(width * (1 - e), 0, width * e, height)
+      ctx.clip()
+      ctx.drawImage(incomingFrame, 0, 0, width, height)
+      ctx.restore()
+      break
+    }
+    case 'wipe-right': {
+      if (outgoingFrame) {
+        ctx.drawImage(outgoingFrame, 0, 0, width, height)
+      }
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(0, 0, width * e, height)
+      ctx.clip()
+      ctx.drawImage(incomingFrame, 0, 0, width, height)
+      ctx.restore()
+      break
+    }
+    case 'zoom': {
+      if (outgoingFrame) {
+        ctx.save()
+        ctx.globalAlpha = 1 - e
+        ctx.translate(width / 2, height / 2)
+        const outScale = 1 + 0.18 * e
+        ctx.scale(outScale, outScale)
+        ctx.drawImage(outgoingFrame, -width / 2, -height / 2, width, height)
+        ctx.restore()
+      }
+      ctx.save()
+      ctx.globalAlpha = e
+      ctx.translate(width / 2, height / 2)
+      const inScale = 0.88 + 0.12 * e
+      ctx.scale(inScale, inScale)
+      ctx.drawImage(incomingFrame, -width / 2, -height / 2, width, height)
+      ctx.restore()
+      break
+    }
+    case 'fade': {
+      ctx.drawImage(incomingFrame, 0, 0, width, height)
+      const blackAlpha = computeFadeTransitionBlackAlpha(p)
+      if (blackAlpha > 0.001) {
+        ctx.fillStyle = `rgba(0, 0, 0, ${blackAlpha.toFixed(4)})`
+        ctx.fillRect(0, 0, width, height)
+      }
+      break
+    }
+  }
+
+  ctx.restore()
+}
+
+export function drawVideoLayerWithTransition(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  videoElement: VideoDrawableSource,
+  videoClip: VideoClip,
+  cleanPlates?: Map<string, HTMLCanvasElement>,
+  videoTransition?: VideoTransitionRenderInput | null,
+) {
+  if (!videoTransition) {
+    drawVideoFrame(ctx, width, height, videoElement, videoClip)
+    drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
+    drawVideoMasks(ctx, width, height, videoElement, videoClip, cleanPlates)
+    return
+  }
+
+  if (videoTransition.type === 'fade') {
+    drawVideoFrame(ctx, width, height, videoElement, videoClip)
+    drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
+    drawVideoMasks(ctx, width, height, videoElement, videoClip, cleanPlates)
+    const blackAlpha = computeFadeTransitionBlackAlpha(videoTransition.progress)
+    if (blackAlpha > 0.001) {
+      ctx.save()
+      ctx.fillStyle = `rgba(0, 0, 0, ${blackAlpha.toFixed(4)})`
+      ctx.fillRect(0, 0, width, height)
+      ctx.restore()
+    }
+    return
+  }
+
+  const scratch = getIncomingTransitionScratch(width, height)
+  const sCtx = scratch.getContext('2d')
+  if (!sCtx) {
+    drawVideoFrame(ctx, width, height, videoElement, videoClip)
+    drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
+    drawVideoMasks(ctx, width, height, videoElement, videoClip, cleanPlates)
+    return
+  }
+
+  sCtx.save()
+  sCtx.setTransform(1, 0, 0, 1, 0, 0)
+  sCtx.globalAlpha = 1
+  sCtx.globalCompositeOperation = 'source-over'
+  sCtx.filter = 'none'
+  sCtx.fillStyle = '#000000'
+  sCtx.fillRect(0, 0, width, height)
+  drawVideoFrame(sCtx, width, height, videoElement, videoClip)
+  drawVideoOutOfFocus(sCtx, width, height, videoElement, videoClip)
+  drawVideoMasks(sCtx, width, height, videoElement, videoClip, cleanPlates)
+  sCtx.restore()
+
+  drawVideoTransitionComposite(
+    ctx,
+    width,
+    height,
+    videoTransition.outgoingFrame ?? null,
+    scratch,
+    videoTransition.type,
+    videoTransition.progress,
+  )
+}
+
 export function renderFrame(params: RenderFrameParams) {
   const {
     ctx,
@@ -1820,6 +2017,7 @@ export function renderFrame(params: RenderFrameParams) {
     cleanPlates,
     currentTime,
     showSafeZone,
+    videoTransition,
   } = params
 
   ctx.save()
@@ -1831,9 +2029,15 @@ export function renderFrame(params: RenderFrameParams) {
   ctx.fillRect(0, 0, width, height)
 
   if (videoElement && videoClip) {
-    drawVideoFrame(ctx, width, height, videoElement, videoClip)
-    drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
-    drawVideoMasks(ctx, width, height, videoElement, videoClip, cleanPlates)
+    drawVideoLayerWithTransition(
+      ctx,
+      width,
+      height,
+      videoElement,
+      videoClip,
+      cleanPlates,
+      videoTransition,
+    )
   }
 
   for (const textClip of activeTexts) {
@@ -2047,6 +2251,7 @@ export function renderThumbnailFrame(params: {
   currentTime?: number
   options: ThumbnailOptions
   showSafeZone?: boolean
+  videoTransition?: VideoTransitionRenderInput | null
 }) {
   const {
     ctx,
@@ -2059,6 +2264,7 @@ export function renderThumbnailFrame(params: {
     currentTime,
     options,
     showSafeZone,
+    videoTransition,
   } = params
 
   ctx.save()
@@ -2070,10 +2276,25 @@ export function renderThumbnailFrame(params: {
   ctx.fillRect(0, 0, width, height)
 
   if (videoElement && videoClip) {
+    const drawThumbVideo = (targetCtx: CanvasRenderingContext2D) => {
+      if (videoTransition) {
+        drawVideoLayerWithTransition(
+          targetCtx,
+          width,
+          height,
+          videoElement,
+          videoClip,
+          undefined,
+          videoTransition,
+        )
+      } else {
+        drawVideoFrame(targetCtx, width, height, videoElement, videoClip)
+        drawVideoOutOfFocus(targetCtx, width, height, videoElement, videoClip)
+      }
+    }
     if (options.grayscaleEnabled) {
       if (options.spotColorEnabled && options.spotColorHex) {
-        drawVideoFrame(ctx, width, height, videoElement, videoClip)
-        drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
+        drawThumbVideo(ctx)
         applySelectiveColorSplash(
           ctx,
           width,
@@ -2084,13 +2305,11 @@ export function renderThumbnailFrame(params: {
       } else {
         ctx.save()
         ctx.filter = 'grayscale(100%)'
-        drawVideoFrame(ctx, width, height, videoElement, videoClip)
-        drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
+        drawThumbVideo(ctx)
         ctx.restore()
       }
     } else {
-      drawVideoFrame(ctx, width, height, videoElement, videoClip)
-      drawVideoOutOfFocus(ctx, width, height, videoElement, videoClip)
+      drawThumbVideo(ctx)
     }
 
     if (options.blurEnabled && (options.blurPx ?? 12) > 0) {

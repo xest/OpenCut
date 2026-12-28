@@ -97,6 +97,7 @@ import {
 import {
   drawTextClip,
   drawVideoFrame,
+  drawVideoLayerWithTransition,
   drawVideoMasks,
   drawVideoOutOfFocus,
   formatStopwatchTime,
@@ -107,6 +108,7 @@ import {
   findActiveTextClips,
   findActiveVideoClip,
   findFreeTextLayer,
+  findVideoTransitionSeams,
   formatTimecode,
   getCounterBoundaries,
   getCounterStepValues,
@@ -121,6 +123,7 @@ import {
   realignSegmentedCaptionToVideos,
   removeGapsLinked,
   resolveCaptionSegmentAtTime,
+  resolveVideoTransitionAtTime,
   setCounterBoundaryAndRedistributeRest,
   splitClipAtTime,
   splitSegmentedCaptionAtTime,
@@ -136,6 +139,7 @@ import {
   DEFAULT_FPS,
   DEFAULT_OUT_OF_FOCUS,
   DEFAULT_TRANSITION_DURATION,
+  DEFAULT_VIDEO_TRANSITION_DURATION,
   detectResolutionTag,
   type AspectRatio,
   type CounterStepEffectType,
@@ -148,10 +152,33 @@ import {
   type VideoMaskRegion,
   type VideoOutOfFocus,
   type VideoRotation,
+  type VideoTransitionType,
 } from '#/editor/types'
 import { useMusicPlayer } from '#/editor/useMusicPlayer'
 
 export const Route = createFileRoute('/editor')({ component: Editor })
+
+const VIDEO_TRANSITION_OPTIONS: {
+  id: VideoTransitionType
+  label: string
+}[] = [
+  { id: 'none', label: '없음' },
+  { id: 'dissolve', label: '디졸브' },
+  { id: 'fade', label: '페이드' },
+  { id: 'slide-left', label: '밀어내기 ←' },
+  { id: 'slide-right', label: '밀어내기 →' },
+  { id: 'wipe-left', label: '와이프 ←' },
+  { id: 'wipe-right', label: '와이프 →' },
+  { id: 'zoom', label: '줌' },
+]
+
+function getOutgoingTransitionCacheKey(
+  clip: VideoClip,
+  sourceTime: number,
+  ratio: AspectRatio,
+): string {
+  return `${ratio}:${clip.id}:${clip.assetId}:${sourceTime.toFixed(2)}:${clip.fitMode}:${clip.scale.toFixed(2)}:${clip.offsetX.toFixed(2)}:${clip.offsetY.toFixed(2)}:${clip.rotation ?? 0}:${clip.flipHorizontal ? 1 : 0}:${clip.outOfFocus?.enabled ? JSON.stringify(clip.outOfFocus) : '0'}:${clip.masks?.length ?? 0}`
+}
 
 const NINE_GRID_POSITIONS: { id: NineGridPosition; label: string }[] = [
   { id: 'top-left', label: '좌상' },
@@ -268,6 +295,8 @@ function Editor() {
   const [focusEditMode, setFocusEditMode] = useState(false)
   const focusDraggingRef = useRef(false)
   const cleanPlatesRef = useRef<Map<string, HTMLCanvasElement>>(new Map())
+  const outgoingFramesRef = useRef<Map<string, HTMLCanvasElement>>(new Map())
+  const videoTransitionSectionRef = useRef<HTMLDivElement | null>(null)
   const projectFileHandleRef = useRef<FileSystemFileHandle | null>(null)
   const lastStartInRef = useRef<FileSystemHandle | null>(null)
 
@@ -708,6 +737,13 @@ function Editor() {
   const activeVideoClip = useMemo(
     () => findActiveVideoClip(videoClips, playhead),
     [videoClips, playhead],
+  )
+  const activeVideoTransition = useMemo(
+    () =>
+      videoTrackHidden
+        ? null
+        : resolveVideoTransitionAtTime(videoClips, playhead),
+    [videoClips, playhead, videoTrackHidden],
   )
 
   useEffect(() => {
@@ -1607,6 +1643,7 @@ function Editor() {
   )
 
   const loadingCleanPlatesRef = useRef<Set<string>>(new Set())
+  const loadingOutgoingFramesRef = useRef<Set<string>>(new Set())
 
   const ensureCleanPlate = useCallback(
     (assetId: string, refSourceTime: number, onReady?: () => void) => {
@@ -1658,7 +1695,91 @@ function Editor() {
     [assets],
   )
 
-  // Render transparent overlay canvas (masks, captions) while hardware <video> renders footage
+  const ensureOutgoingTransitionFrame = useCallback(
+    (
+      clip: VideoClip,
+      sourceTime: number,
+      ratio: AspectRatio,
+      onReady?: () => void,
+    ) => {
+      const asset = assets[clip.assetId]
+      if (!asset?.url) return
+      const key = getOutgoingTransitionCacheKey(clip, sourceTime, ratio)
+      if (
+        outgoingFramesRef.current.has(key) ||
+        loadingOutgoingFramesRef.current.has(key)
+      ) {
+        return
+      }
+      loadingOutgoingFramesRef.current.add(key)
+
+      const tempVideo = document.createElement('video')
+      tempVideo.muted = true
+      tempVideo.playsInline = true
+      tempVideo.preload = 'auto'
+      tempVideo.src = asset.url
+
+      const cleanup = () => {
+        loadingOutgoingFramesRef.current.delete(key)
+        tempVideo.src = ''
+      }
+
+      tempVideo.onloadeddata = () => {
+        const clamped = Math.max(
+          0,
+          Math.min(
+            Math.max(0, (tempVideo.duration || sourceTime) - 0.02),
+            sourceTime,
+          ),
+        )
+        tempVideo.currentTime = clamped
+      }
+      tempVideo.onseeked = () => {
+        const w = ratio === '16:9' ? 960 : 540
+        const h = ratio === '16:9' ? 540 : 960
+        const snap = document.createElement('canvas')
+        snap.width = w
+        snap.height = h
+        const sCtx = snap.getContext('2d')
+        if (sCtx) {
+          sCtx.fillStyle = '#000000'
+          sCtx.fillRect(0, 0, w, h)
+          drawVideoFrame(sCtx, w, h, tempVideo, clip)
+          drawVideoOutOfFocus(sCtx, w, h, tempVideo, clip)
+          drawVideoMasks(sCtx, w, h, tempVideo, clip, cleanPlatesRef.current)
+          outgoingFramesRef.current.set(key, snap)
+          onReady?.()
+        }
+        cleanup()
+      }
+      tempVideo.onerror = cleanup
+    },
+    [assets],
+  )
+
+  useEffect(() => {
+    const seams = findVideoTransitionSeams(videoClips)
+    for (const seam of seams) {
+      if (seam.transition === 'none' || seam.transition === 'fade') continue
+      const endSourceTime = Math.max(
+        0,
+        Math.min(
+          Math.max(0, seam.prevClip.sourceDuration - 0.02),
+          seam.prevClip.sourceStart + seam.prevClip.duration - 0.02,
+        ),
+      )
+      ensureOutgoingTransitionFrame(
+        seam.prevClip,
+        endSourceTime,
+        aspectRatio,
+        () => {
+          drawPreviewRef.current()
+        },
+      )
+    }
+  }, [videoClips, aspectRatio, ensureOutgoingTransitionFrame])
+
+  // Render transparent overlay canvas (masks, transitions, captions) while hardware <video> renders footage
   const drawPreview = useCallback(() => {
     const canvas = previewCanvasRef.current
     if (!canvas) return
@@ -1673,67 +1794,113 @@ function Editor() {
 
     ctx.clearRect(0, 0, previewW, previewH)
 
-    const hasVideoTransform = Boolean(
-      activeVideoClip &&
-        ((activeVideoClip.rotation ?? 0) !== 0 ||
-          activeVideoClip.flipHorizontal),
-    )
     if (
       activeVideoClip &&
       !videoTrackHidden &&
-      hasVideoTransform &&
+      activeVideoTransition &&
       videoElRef.current
     ) {
-      ctx.fillStyle = '#000000'
-      ctx.fillRect(0, 0, previewW, previewH)
-      drawVideoFrame(
-        ctx,
-        previewW,
-        previewH,
-        videoElRef.current,
-        activeVideoClip,
-      )
-    }
-
-    if (
-      activeVideoClip &&
-      !videoTrackHidden &&
-      activeVideoClip.outOfFocus?.enabled
-    ) {
-      drawVideoOutOfFocus(
-        ctx,
-        previewW,
-        previewH,
-        videoElRef.current,
-        activeVideoClip,
-      )
-    }
-
-    if (
-      activeVideoClip &&
-      !videoTrackHidden &&
-      activeVideoClip.masks &&
-      activeVideoClip.masks.length > 0
-    ) {
-      for (const mask of activeVideoClip.masks) {
-        if (mask.mode === 'clean-plate') {
-          const refT = mask.refSourceTime ?? activeVideoClip.sourceStart
-          const key = `${activeVideoClip.assetId}:${refT.toFixed(2)}`
-          if (!cleanPlatesRef.current.has(key)) {
-            ensureCleanPlate(activeVideoClip.assetId, refT, () => {
+      let outgoingFrame: HTMLCanvasElement | null = null
+      if (
+        activeVideoTransition.type !== 'fade' &&
+        activeVideoTransition.outgoingClip &&
+        activeVideoTransition.outgoingSourceTime !== null
+      ) {
+        const key = getOutgoingTransitionCacheKey(
+          activeVideoTransition.outgoingClip,
+          activeVideoTransition.outgoingSourceTime,
+          aspectRatio,
+        )
+        outgoingFrame = outgoingFramesRef.current.get(key) ?? null
+        if (!outgoingFrame) {
+          ensureOutgoingTransitionFrame(
+            activeVideoTransition.outgoingClip,
+            activeVideoTransition.outgoingSourceTime,
+            aspectRatio,
+            () => {
               drawPreviewRef.current()
-            })
-          }
+            },
+          )
         }
       }
-      drawVideoMasks(
+      ctx.fillStyle = '#000000'
+      ctx.fillRect(0, 0, previewW, previewH)
+      drawVideoLayerWithTransition(
         ctx,
         previewW,
         previewH,
         videoElRef.current,
         activeVideoClip,
         cleanPlatesRef.current,
+        {
+          type: activeVideoTransition.type,
+          progress: activeVideoTransition.progress,
+          outgoingFrame,
+        },
       )
+    } else {
+      const hasVideoTransform = Boolean(
+        activeVideoClip &&
+          ((activeVideoClip.rotation ?? 0) !== 0 ||
+            activeVideoClip.flipHorizontal),
+      )
+      if (
+        activeVideoClip &&
+        !videoTrackHidden &&
+        hasVideoTransform &&
+        videoElRef.current
+      ) {
+        ctx.fillStyle = '#000000'
+        ctx.fillRect(0, 0, previewW, previewH)
+        drawVideoFrame(
+          ctx,
+          previewW,
+          previewH,
+          videoElRef.current,
+          activeVideoClip,
+        )
+      }
+
+      if (
+        activeVideoClip &&
+        !videoTrackHidden &&
+        activeVideoClip.outOfFocus?.enabled
+      ) {
+        drawVideoOutOfFocus(
+          ctx,
+          previewW,
+          previewH,
+          videoElRef.current,
+          activeVideoClip,
+        )
+      }
+
+      if (
+        activeVideoClip &&
+        !videoTrackHidden &&
+        activeVideoClip.masks &&
+        activeVideoClip.masks.length > 0
+      ) {
+        for (const mask of activeVideoClip.masks) {
+          if (mask.mode === 'clean-plate') {
+            const refT = mask.refSourceTime ?? activeVideoClip.sourceStart
+            const key = `${activeVideoClip.assetId}:${refT.toFixed(2)}`
+            if (!cleanPlatesRef.current.has(key)) {
+              ensureCleanPlate(activeVideoClip.assetId, refT, () => {
+                drawPreviewRef.current()
+              })
+            }
+          }
+        }
+        drawVideoMasks(
+          ctx,
+          previewW,
+          previewH,
+          videoElRef.current,
+          activeVideoClip,
+          cleanPlatesRef.current,
+        )
+      }
     }
 
     for (const textClip of activeTextClips) {
@@ -1742,10 +1909,12 @@ function Editor() {
   }, [
     aspectRatio,
     activeVideoClip,
+    activeVideoTransition,
     videoTrackHidden,
     activeTextClips,
     playhead,
     ensureCleanPlate,
+    ensureOutgoingTransitionFrame,
   ])
 
   const drawPreviewRef = useRef(drawPreview)
@@ -4398,7 +4567,8 @@ function Editor() {
                 className={`w-full h-full pointer-events-none transition-opacity ${
                   activeVideoClip && !videoTrackHidden
                     ? (activeVideoClip.rotation ?? 0) !== 0 ||
-                      activeVideoClip.flipHorizontal
+                      activeVideoClip.flipHorizontal ||
+                      activeVideoTransition !== null
                       ? 'opacity-[0.001]'
                       : 'opacity-100'
                     : 'opacity-0'
@@ -5931,6 +6101,216 @@ function Editor() {
                     )
                   }}
                 />
+              </div>
+
+              <div
+                ref={videoTransitionSectionRef}
+                className="pt-2 border-t border-zinc-800 space-y-2.5"
+              >
+                {(() => {
+                  const seams = findVideoTransitionSeams(videoClips)
+                  const hasPrevAdjacentClip = seams.some(
+                    (s) => s.nextClip.id === selectedVideoClip.id,
+                  )
+                  const curTrans: VideoTransitionType =
+                    selectedVideoClip.transitionIn ?? 'none'
+                  const curDur =
+                    selectedVideoClip.transitionInDuration ??
+                    DEFAULT_VIDEO_TRANSITION_DURATION
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <Label className="text-xs text-sky-300 font-medium">
+                          화면 전환 (클립 경계)
+                        </Label>
+                        {curTrans !== 'none' && (
+                          <span className="text-[10px] font-mono text-sky-400">
+                            {curDur.toFixed(2)}s
+                          </span>
+                        )}
+                      </div>
+                      {!hasPrevAdjacentClip && (
+                        <p className="text-[10px] text-zinc-500">
+                          첫 클립에서는 페이드(블랙에서 등장)만 적용됩니다.
+                        </p>
+                      )}
+                      <div className="grid grid-cols-4 gap-1">
+                        {VIDEO_TRANSITION_OPTIONS.map((opt) => {
+                          const isDisabled =
+                            !hasPrevAdjacentClip &&
+                            opt.id !== 'none' &&
+                            opt.id !== 'fade'
+                          const active = curTrans === opt.id
+                          return (
+                            <Button
+                              key={opt.id}
+                              type="button"
+                              size="xs"
+                              disabled={isDisabled}
+                              variant={active ? 'default' : 'outline'}
+                              className={`h-7 px-1 text-[10px] ${
+                                active
+                                  ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                                  : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                              }`}
+                              onClick={() => {
+                                pushHistory('클립 화면 전환 변경')
+                                setVideoClips((prev) =>
+                                  prev.map((c) =>
+                                    c.id === selectedVideoClip.id
+                                      ? {
+                                          ...c,
+                                          transitionIn:
+                                            opt.id === 'none'
+                                              ? undefined
+                                              : opt.id,
+                                          transitionInDuration:
+                                            opt.id === 'none'
+                                              ? undefined
+                                              : (c.transitionInDuration ??
+                                                DEFAULT_VIDEO_TRANSITION_DURATION),
+                                        }
+                                      : c,
+                                  ),
+                                )
+                              }}
+                            >
+                              {opt.label}
+                            </Button>
+                          )
+                        })}
+                      </div>
+                      {curTrans !== 'none' && (
+                        <div className="space-y-2 rounded-md border border-sky-900/50 bg-sky-950/20 p-2">
+                          <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                            <span>전환 시간</span>
+                            <div className="flex items-center gap-1">
+                              {[0.3, 0.5, 0.8].map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => {
+                                    pushHistory('클립 전환 시간 변경')
+                                    setVideoClips((prev) =>
+                                      prev.map((c) =>
+                                        c.id === selectedVideoClip.id
+                                          ? {
+                                              ...c,
+                                              transitionInDuration: preset,
+                                            }
+                                          : c,
+                                      ),
+                                    )
+                                  }}
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                                    Math.abs(curDur - preset) < 0.01
+                                      ? 'bg-sky-600/40 border-sky-400 text-white'
+                                      : 'border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {preset.toFixed(1)}s
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <Slider
+                            min={0.15}
+                            max={1.2}
+                            step={0.05}
+                            value={[curDur]}
+                            onValueChange={(raw) => {
+                              const val = Array.isArray(raw) ? raw[0] : raw
+                              pushHistory(
+                                '클립 전환 시간 변경',
+                                `v-trans-dur:${selectedVideoClip.id}`,
+                              )
+                              setVideoClips((prev) =>
+                                prev.map((c) =>
+                                  c.id === selectedVideoClip.id
+                                    ? {
+                                        ...c,
+                                        transitionInDuration: Number(
+                                          val.toFixed(2),
+                                        ),
+                                      }
+                                    : c,
+                                ),
+                              )
+                            }}
+                          />
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            className="w-full h-7 text-[11px] border-sky-700/60 text-sky-200 hover:bg-sky-950/50"
+                            onClick={() => {
+                              setPlayhead(
+                                Math.max(0, selectedVideoClip.timelineStart - 0.5),
+                              )
+                              setIsPlaying(true)
+                            }}
+                          >
+                            <Play className="w-3 h-3 mr-1" />
+                            전환 미리보기
+                          </Button>
+                        </div>
+                      )}
+                      {videoClips.length > 1 && (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={curTrans === 'none' || seams.length === 0}
+                            className="h-7 text-[11px] border-zinc-700 text-zinc-200 hover:bg-zinc-800 disabled:opacity-45"
+                            onClick={() => {
+                              pushHistory('모든 클립 경계에 전환 적용')
+                              const targetIds = new Set(
+                                seams.map((s) => s.nextClip.id),
+                              )
+                              setVideoClips((prev) =>
+                                prev.map((c) =>
+                                  targetIds.has(c.id)
+                                    ? {
+                                        ...c,
+                                        transitionIn: curTrans,
+                                        transitionInDuration: curDur,
+                                      }
+                                    : c,
+                                ),
+                              )
+                            }}
+                          >
+                            모든 경계에 적용
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={
+                              !videoClips.some(
+                                (c) => (c.transitionIn ?? 'none') !== 'none',
+                              )
+                            }
+                            className="h-7 text-[11px] text-zinc-400 hover:text-rose-300 hover:bg-rose-950/30 disabled:opacity-45"
+                            onClick={() => {
+                              pushHistory('모든 클립 전환 해제')
+                              setVideoClips((prev) =>
+                                prev.map((c) => ({
+                                  ...c,
+                                  transitionIn: undefined,
+                                  transitionInDuration: undefined,
+                                })),
+                              )
+                            }}
+                          >
+                            모두 해제
+                          </Button>
+                        </div>
+                      )}
+                    </>
+                  )
+                })()}
               </div>
 
               <div className="pt-2 border-t border-zinc-800 space-y-2.5">
@@ -8904,6 +9284,18 @@ function Editor() {
             ),
           )
         }
+        onSelectVideoTransitionSeam={(nextClipId, cutTime) => {
+          setMultiSelection({ videoIds: [], textIds: [] })
+          setSelection({ kind: 'video', id: nextClipId })
+          setIsPlaying(false)
+          setPlayhead(cutTime + 0.05)
+          requestAnimationFrame(() => {
+            videoTransitionSectionRef.current?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'nearest',
+            })
+          })
+        }}
         onDeleteSelected={handleDeleteSelected}
         onBeginDrag={(label) => pushHistory(label ?? '타임라인 편집')}
         onMoveVideoClip={(id, nextStart) =>
@@ -9062,6 +9454,26 @@ function Editor() {
         videoElement={videoElRef.current}
         videoClip={activeVideoClip}
         activeTexts={activeTextClips}
+        videoTransition={
+          activeVideoTransition
+            ? {
+                type: activeVideoTransition.type,
+                progress: activeVideoTransition.progress,
+                outgoingFrame:
+                  activeVideoTransition.type !== 'fade' &&
+                  activeVideoTransition.outgoingClip &&
+                  activeVideoTransition.outgoingSourceTime !== null
+                    ? (outgoingFramesRef.current.get(
+                        getOutgoingTransitionCacheKey(
+                          activeVideoTransition.outgoingClip,
+                          activeVideoTransition.outgoingSourceTime,
+                          aspectRatio,
+                        ),
+                      ) ?? null)
+                    : null,
+              }
+            : null
+        }
         workspaceDirHandle={workspaceDirHandle}
         projectFileHandle={projectFileHandleRef.current}
         projectBaseName={projectBaseName}

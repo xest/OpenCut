@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { computeProjectSignature } from './projectStorage'
 import {
+  computeFadeTransitionBlackAlpha,
   computeTextTransitionState,
   computeVideoDrawTransform,
   formatNumberCounterText,
@@ -11,8 +12,10 @@ import {
 } from './render'
 import {
   TIMELINE_ZOOM_LEVELS,
+  clampVideoTransitionDuration,
   computeMusicGainAtTime,
   extractRangeLinked,
+  findVideoTransitionSeams,
   formatCounterDisplayText,
   getCounterBoundaries,
   getCounterStepValues,
@@ -27,6 +30,7 @@ import {
   removeGaps,
   resolveCaptionSegmentAtTime,
   resolveCounterStateAtTime,
+  resolveVideoTransitionAtTime,
   setCounterBoundaryAndRedistributeRest,
   splitClipAtTime,
   splitSegmentedCaptionAtTime,
@@ -1100,5 +1104,179 @@ describe('computeProjectSignature', () => {
     expect(realigned.captionBoundaries?.map((b) => Number((2 + b * 8).toFixed(2)))).toEqual([
       4,
     ])
+  })
+
+  it('finds video transition seams only for touching clips and skips gaps', () => {
+    const clips = [
+      makeClip({ id: 'v1', timelineStart: 0, duration: 5 }),
+      makeClip({
+        id: 'v2',
+        timelineStart: 5,
+        duration: 4,
+        transitionIn: 'dissolve',
+        transitionInDuration: 0.5,
+      }),
+      makeClip({
+        id: 'v3',
+        timelineStart: 10, // 1s gap after v2
+        duration: 4,
+        transitionIn: 'slide-left',
+      }),
+      makeClip({
+        id: 'v4',
+        timelineStart: 14.02, // within 0.05s tolerance
+        duration: 3,
+      }),
+    ]
+    const seams = findVideoTransitionSeams(clips)
+    expect(seams).toHaveLength(2)
+    expect(seams[0]).toMatchObject({
+      prevClip: { id: 'v1' },
+      nextClip: { id: 'v2' },
+      cutTime: 5,
+      transition: 'dissolve',
+      duration: 0.5,
+    })
+    expect(seams[1]).toMatchObject({
+      prevClip: { id: 'v3' },
+      nextClip: { id: 'v4' },
+      cutTime: 14.02,
+      transition: 'none',
+    })
+  })
+
+  it('clamps video transition duration safely to clip lengths', () => {
+    const prev = makeClip({ id: 'v1', timelineStart: 0, duration: 0.4 })
+    const next = makeClip({
+      id: 'v2',
+      timelineStart: 0.4,
+      duration: 0.5,
+      transitionIn: 'dissolve',
+    })
+    expect(clampVideoTransitionDuration(prev, next, 0.05)).toBeCloseTo(0.15)
+    expect(clampVideoTransitionDuration(prev, next, 2.0)).toBeCloseTo(0.425)
+
+    const nextFade = { ...next, transitionIn: 'fade' as const }
+    expect(clampVideoTransitionDuration(prev, nextFade, 1.0)).toBeCloseTo(0.36)
+  })
+
+  it('resolves A->B and centered fade video transitions accurately', () => {
+    const clips = [
+      makeClip({
+        id: 'v1',
+        timelineStart: 0,
+        duration: 5,
+        sourceStart: 1,
+        sourceDuration: 10,
+        transitionIn: 'fade',
+        transitionInDuration: 0.6,
+      }),
+      makeClip({
+        id: 'v2',
+        timelineStart: 5,
+        duration: 5,
+        transitionIn: 'dissolve',
+        transitionInDuration: 0.4,
+      }),
+      makeClip({
+        id: 'v3',
+        timelineStart: 10,
+        duration: 5,
+        transitionIn: 'fade',
+        transitionInDuration: 0.6,
+      }),
+      makeClip({
+        id: 'v4',
+        timelineStart: 15,
+        duration: 5,
+        transitionIn: 'slide-left',
+        transitionInDuration: 0.5,
+      }),
+      makeClip({
+        id: 'v5',
+        timelineStart: 20,
+        duration: 5,
+        transitionIn: 'wipe-right',
+        transitionInDuration: 0.5,
+      }),
+      makeClip({
+        id: 'v6',
+        timelineStart: 25,
+        duration: 5,
+        transitionIn: 'zoom',
+        transitionInDuration: 0.4,
+      }),
+    ]
+
+    // Clip 0 fade-in from black (0..0.3s -> progress 0.5..1.0)
+    const startFade = resolveVideoTransitionAtTime(clips, 0)
+    expect(startFade).toMatchObject({ type: 'fade', outgoingClip: null })
+    expect(startFade?.progress).toBeCloseTo(0.5)
+    expect(resolveVideoTransitionAtTime(clips, 0.3)).toBeNull()
+
+    // Dissolve at cut 5.0 (5.0..5.4)
+    const dissolve = resolveVideoTransitionAtTime(clips, 5.2)
+    expect(dissolve).toMatchObject({
+      type: 'dissolve',
+      outgoingClip: { id: 'v1' },
+      incomingClip: { id: 'v2' },
+    })
+    expect(dissolve?.progress).toBeCloseTo(0.5)
+    expect(dissolve?.outgoingSourceTime).toBeCloseTo(5.98)
+    expect(resolveVideoTransitionAtTime(clips, 5.45)).toBeNull()
+
+    // Centered fade at cut 10.0 (9.7..10.3)
+    const fadeOutHalf = resolveVideoTransitionAtTime(clips, 9.85)
+    expect(fadeOutHalf).toMatchObject({
+      type: 'fade',
+      outgoingClip: { id: 'v2' },
+      incomingClip: { id: 'v3' },
+    })
+    expect(fadeOutHalf?.progress).toBeCloseTo(0.25)
+    const fadeInHalf = resolveVideoTransitionAtTime(clips, 10.15)
+    expect(fadeInHalf?.progress).toBeCloseTo(0.75)
+
+    // Slide / wipe / zoom
+    expect(resolveVideoTransitionAtTime(clips, 15.25)?.type).toBe('slide-left')
+    expect(resolveVideoTransitionAtTime(clips, 20.1)?.type).toBe('wipe-right')
+    expect(resolveVideoTransitionAtTime(clips, 25.2)?.type).toBe('zoom')
+
+    // Gap prevents A->B transition
+    const gapClips = [
+      makeClip({ id: 'a', timelineStart: 0, duration: 5 }),
+      makeClip({
+        id: 'b',
+        timelineStart: 6,
+        duration: 5,
+        transitionIn: 'dissolve',
+      }),
+    ]
+    expect(resolveVideoTransitionAtTime(gapClips, 6.1)).toBeNull()
+  })
+
+  it('clears transitionIn on rightClip when splitting a video clip', () => {
+    const clips = [
+      makeClip({
+        id: 'v1',
+        timelineStart: 0,
+        duration: 8,
+        transitionIn: 'dissolve',
+        transitionInDuration: 0.6,
+      }),
+    ]
+    const res = splitClipAtTime(clips, 'v1', 4, () => 'v2')
+    expect(res.rightId).toBe('v2')
+    expect(res.clips[0].transitionIn).toBe('dissolve')
+    expect(res.clips[0].transitionInDuration).toBe(0.6)
+    expect(res.clips[1].transitionIn).toBeUndefined()
+    expect(res.clips[1].transitionInDuration).toBeUndefined()
+  })
+
+  it('computes fade-to-black alpha peaking at midpoint', () => {
+    expect(computeFadeTransitionBlackAlpha(0)).toBeCloseTo(0)
+    expect(computeFadeTransitionBlackAlpha(0.5)).toBeCloseTo(1)
+    expect(computeFadeTransitionBlackAlpha(1)).toBeCloseTo(0)
+    expect(computeFadeTransitionBlackAlpha(0.25)).toBeCloseTo(0.5)
+    expect(computeFadeTransitionBlackAlpha(0.75)).toBeCloseTo(0.5)
   })
 })

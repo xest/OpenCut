@@ -1,9 +1,11 @@
 import {
   DEFAULT_TRANSITION_DURATION,
+  DEFAULT_VIDEO_TRANSITION_DURATION,
   type CaptionSegment,
   type MusicClip,
   type TextClip,
   type VideoClip,
+  type VideoTransitionType,
 } from './types'
 
 const MIN_CLIP_DURATION = 0.1
@@ -192,6 +194,8 @@ export function splitClipAtTime(
     timelineStart: playheadTime,
     sourceStart: clip.sourceStart + leftDuration,
     duration: rightDuration,
+    transitionIn: undefined,
+    transitionInDuration: undefined,
   }
 
   const next = [...clips]
@@ -1514,4 +1518,162 @@ export function mergeSegmentedCaptionSegment(
     },
     nextSegmentIndex: segmentIndex - 1,
   }
+}
+
+export interface VideoTransitionSeam {
+  prevClip: VideoClip
+  nextClip: VideoClip
+  cutTime: number
+  transition: VideoTransitionType
+  duration: number
+}
+
+export interface ActiveVideoTransition {
+  type: Exclude<VideoTransitionType, 'none'>
+  progress: number
+  duration: number
+  cutTime: number
+  outgoingClip: VideoClip | null
+  incomingClip: VideoClip
+  outgoingSourceTime: number | null
+}
+
+const VIDEO_SEAM_EPS = 0.05
+
+export function clampVideoTransitionDuration(
+  prevClip: VideoClip | null,
+  nextClip: VideoClip,
+  rawDuration?: number,
+): number {
+  const base = Number.isFinite(rawDuration)
+    ? (rawDuration as number)
+    : DEFAULT_VIDEO_TRANSITION_DURATION
+  let dur = Math.max(0.15, Math.min(1.5, base))
+  dur = Math.min(dur, Math.max(0.1, nextClip.duration * 0.85))
+  if (prevClip && nextClip.transitionIn === 'fade') {
+    dur = Math.min(
+      dur,
+      Math.max(0.1, Math.min(prevClip.duration, nextClip.duration) * 0.9),
+    )
+  }
+  return dur
+}
+
+export function findVideoTransitionSeams(
+  clips: VideoClip[],
+): VideoTransitionSeam[] {
+  if (clips.length < 2) return []
+  const sorted = [...clips].sort((a, b) => a.timelineStart - b.timelineStart)
+  const seams: VideoTransitionSeam[] = []
+  for (let i = 1; i < sorted.length; i++) {
+    const prevClip = sorted[i - 1]
+    const nextClip = sorted[i]
+    const prevEnd = prevClip.timelineStart + prevClip.duration
+    if (Math.abs(nextClip.timelineStart - prevEnd) <= VIDEO_SEAM_EPS) {
+      seams.push({
+        prevClip,
+        nextClip,
+        cutTime: nextClip.timelineStart,
+        transition: nextClip.transitionIn ?? 'none',
+        duration: clampVideoTransitionDuration(
+          prevClip,
+          nextClip,
+          nextClip.transitionInDuration,
+        ),
+      })
+    }
+  }
+  return seams
+}
+
+export function resolveVideoTransitionAtTime(
+  clips: VideoClip[],
+  time: number,
+): ActiveVideoTransition | null {
+  if (clips.length === 0) return null
+  const sorted = [...clips].sort((a, b) => a.timelineStart - b.timelineStart)
+  for (let i = 0; i < sorted.length; i++) {
+    const clip = sorted[i]
+    const tType = clip.transitionIn ?? 'none'
+    if (tType === 'none') continue
+
+    const prevCandidate = i > 0 ? sorted[i - 1] : null
+    const prevClip =
+      prevCandidate &&
+      Math.abs(
+        clip.timelineStart -
+          (prevCandidate.timelineStart + prevCandidate.duration),
+      ) <= VIDEO_SEAM_EPS
+        ? prevCandidate
+        : null
+
+    const cutTime = clip.timelineStart
+    if (tType === 'fade') {
+      const dur = clampVideoTransitionDuration(
+        prevClip,
+        clip,
+        clip.transitionInDuration,
+      )
+      const half = dur / 2
+      if (prevClip) {
+        if (time >= cutTime - half && time < cutTime + half) {
+          const progress = Math.max(
+            0,
+            Math.min(1, (time - (cutTime - half)) / dur),
+          )
+          return {
+            type: 'fade',
+            progress,
+            duration: dur,
+            cutTime,
+            outgoingClip: prevClip,
+            incomingClip: clip,
+            outgoingSourceTime: null,
+          }
+        }
+      } else {
+        if (time >= cutTime && time < cutTime + half) {
+          const progress = Math.max(
+            0.5,
+            Math.min(1, 0.5 + ((time - cutTime) / half) * 0.5),
+          )
+          return {
+            type: 'fade',
+            progress,
+            duration: dur,
+            cutTime,
+            outgoingClip: null,
+            incomingClip: clip,
+            outgoingSourceTime: null,
+          }
+        }
+      }
+    } else if (prevClip) {
+      const dur = clampVideoTransitionDuration(
+        prevClip,
+        clip,
+        clip.transitionInDuration,
+      )
+      if (time >= cutTime && time < cutTime + dur) {
+        const progress = Math.max(0, Math.min(1, (time - cutTime) / dur))
+        const outgoingSourceTime = Math.max(
+          0,
+          Math.min(
+            Math.max(0, prevClip.sourceDuration - 0.02),
+            prevClip.sourceStart + prevClip.duration - 0.02,
+          ),
+        )
+        return {
+          type: tType,
+          progress,
+          duration: dur,
+          cutTime,
+          outgoingClip: prevClip,
+          incomingClip: clip,
+          outgoingSourceTime,
+        }
+      }
+    }
+  }
+  return null
 }

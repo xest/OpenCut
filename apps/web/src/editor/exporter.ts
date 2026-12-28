@@ -1,11 +1,18 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
 import { createMusicRemovalChain } from './audioDsp'
 import { ensureTextClipsFontsLoaded } from './fonts'
-import { renderFrame } from './render'
+import {
+  drawVideoFrame,
+  drawVideoMasks,
+  drawVideoOutOfFocus,
+  renderFrame,
+} from './render'
 import {
   findActiveTextClips,
   findActiveVideoClip,
+  findVideoTransitionSeams,
   getVideoTimelineDuration,
+  resolveVideoTransitionAtTime,
 } from './timelineOps'
 import {
   CANVAS_PRESETS,
@@ -888,6 +895,44 @@ export async function exportFhdMp4Dual(
       poolLastSourceTime.clear()
     }
 
+    // Pre-capture outgoing end-frame snapshots for A->B video transitions
+    const outgoingTransitionFrames = new Map<string, HTMLCanvasElement>()
+    if (!videoTrackHidden) {
+      const seams = findVideoTransitionSeams(videoClips)
+      let capturedAnyOutgoing = false
+      for (const seam of seams) {
+        if (seam.transition === 'none' || seam.transition === 'fade') continue
+        if (outgoingTransitionFrames.has(seam.prevClip.id)) continue
+        const pool = await getOrCreatePool(seam.prevClip.assetId)
+        const v = pool?.[0]
+        if (!v) continue
+        const endSourceTime = Math.max(
+          0,
+          Math.min(
+            Math.max(0, seam.prevClip.sourceDuration - 0.02),
+            seam.prevClip.sourceStart + seam.prevClip.duration - 0.02,
+          ),
+        )
+        await seekVideo(v, endSourceTime, signal)
+        const snap = document.createElement('canvas')
+        snap.width = width
+        snap.height = height
+        const sCtx = snap.getContext('2d')
+        if (sCtx) {
+          sCtx.fillStyle = '#000000'
+          sCtx.fillRect(0, 0, width, height)
+          drawVideoFrame(sCtx, width, height, v, seam.prevClip)
+          drawVideoOutOfFocus(sCtx, width, height, v, seam.prevClip)
+          drawVideoMasks(sCtx, width, height, v, seam.prevClip, cleanPlates)
+          outgoingTransitionFrames.set(seam.prevClip.id, snap)
+          capturedAnyOutgoing = true
+        }
+      }
+      if (capturedAnyOutgoing) {
+        poolLastSourceTime.clear()
+      }
+    }
+
     const frameDurationUs = Math.round(1_000_000 / fps)
     let currentClipId: string | null = null
     videoEncoder = createConfiguredVideoEncoder()
@@ -958,6 +1003,9 @@ export async function exportFhdMp4Dual(
       }
 
       try {
+        const activeTransition = videoTrackHidden
+          ? null
+          : resolveVideoTransitionAtTime(videoClips, time)
         renderFrame({
           ctx,
           width,
@@ -969,6 +1017,17 @@ export async function exportFhdMp4Dual(
           cleanPlates,
           currentTime: time,
           showSafeZone: false,
+          videoTransition: activeTransition
+            ? {
+                type: activeTransition.type,
+                progress: activeTransition.progress,
+                outgoingFrame: activeTransition.outgoingClip
+                  ? (outgoingTransitionFrames.get(
+                      activeTransition.outgoingClip.id,
+                    ) ?? null)
+                  : null,
+              }
+            : null,
         })
 
         const frame = new VideoFrame(canvas, {
